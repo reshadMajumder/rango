@@ -2,102 +2,86 @@
 
 A modern Python web framework built on Starlette with Django-like features for rapid API development.
 
+> **Alpha.** Rango has not had an independent security audit, and its API may change.
+
 ## Features
 
-- **Starlette Integration**: Built on top of Starlette for high performance and ASGI compatibility
-- **Django-like Structure**: Familiar project and app structure similar to Django
-- **ORM Integration**: Built-in Tortoise ORM support with Aerich migrations
-- **Generic Views**: Pre-built views for common CRUD operations
-- **Serializers**: Django REST Framework-like serializers
-- **CLI Tools**: Command-line interface for project management
-- **CORS Middleware**: Built-in CORS support
-- **Manual Database Management**: Safe, Django-like database migration workflow
+- **Starlette core**: async, ASGI, low overhead
+- **Django-like structure**: projects, apps, `manage.py`
+- **Tortoise ORM** with Aerich migrations
+- **Viewsets**: one class for all of a model's endpoints, with filters, sorting and hooks
+- **WebSockets** that check login and permissions
+- **Serializers** validated by Pydantic
+- **Permissions** that refuse changes unless a view allows them
+- **Secure defaults**: host checks, CSRF protection, body size limit, security headers
+- **JSON errors** in one format
+- **Developer commands**: `test`, `shell` and `check`
+
+Optional, added only when you ask for it:
+
+- **Users and login**: bearer tokens, session cookies, Argon2 password hashing
+- **API docs**, generated from your code
+- **File uploads** and **Postgres** support
 
 ## Installation
 
-### Option 1: Install globally (recommended for CLI usage)
 ```bash
-pip install rango-api
+pip install rango-api              # the core
+pip install "rango-api[users]"     # with users and login
+pip install "rango-api[postgres]"  # with Postgres support
 ```
 
-### Option 2: Use manage.py (for project-specific usage)
+The other extras are `uploads`, `websockets` and `test`. Combine them with commas:
+
 ```bash
-# Clone or download the framework
-# Use python manage.py commands instead of rango commands
+pip install "rango-api[users,postgres,test]"
 ```
+
+Requires Python 3.11 or newer.
 
 ## Quick Start
 
-### Option A: Using global CLI (if installed globally)
-
 ```bash
-# 1. Create a new project
 rango startproject myproject
 cd myproject
-
-# 2. Create an app
 rango startapp blog
-
-# 3. Initialize database
 rango initdb
-
-# 4. Start server
 rango runserver
 ```
 
-### Option B: Using manage.py (project-specific)
+Then open http://127.0.0.1:8000/blog/categories.
 
-```bash
-# 1. Create a new project
-python manage.py startproject myproject
-cd myproject
+Anyone can read this data, but nobody can change it yet. Decide who may by setting
+`permission_classes` in `apps/blog/views.py`:
 
-# 2. Create an app
-python manage.py startapp blog
+```python
+from rango_api import AllowAny
 
-# 3. Initialize database
-python manage.py initdb
-
-# 4. Start server
-python manage.py runserver
+class BlogCategoryViewSet(ModelViewSet):
+    permission_classes = [AllowAny]  # anyone, even strangers
+    ...
 ```
+
+`AllowAny` is fine on your own machine. For a real site, [add users](#users-and-login-optional)
+or [write your own check](#permissions).
+
+Inside a project, `python manage.py <command>` does the same as `rango <command>`.
+Set `RANGO_DEBUG=1` to see tracebacks in responses while developing. Never set it
+in production.
 
 ## Database Management
 
-Rango Framework uses Tortoise ORM with Aerich for database migrations, providing a Django-like experience.
-
-### Initial Setup (First Time Only)
-
 ```bash
-# After creating a project and app
-python manage.py initdb
-```
-
-### Development Workflow
-
-```bash
-# 1. Modify models in your app
-# ... edit models.py ...
-
-# 2. Create migrations
 python manage.py makemigrations "description of changes"
-
-# 3. Apply migrations
 python manage.py migrate
-
-# 4. Check status (optional)
 python manage.py migrate_status
 ```
 
-### Production Safety
+The server never changes your tables. It does check the database on startup, and
+stops if it can't connect. See [DATABASE_GUIDE.md](DATABASE_GUIDE.md).
 
-- **No automatic migrations**: Database schema changes must be explicitly applied
-- **Manual migration control**: You control when and how migrations are applied
-- **Automatic DB connection**: Database connection is initialized on first request
-- **Migration tracking**: Aerich tracks applied migrations
-- **Rollback support**: Aerich supports migration rollbacks
-
-For detailed database management guide, see [DATABASE_GUIDE.md](DATABASE_GUIDE.md).
+Projects start on SQLite. Some schema changes only work on Postgres, so
+[use it for anything you plan to deploy](DATABASE_GUIDE.md#7-sqlite-and-postgres).
 
 ## Tutorial
 
@@ -107,11 +91,11 @@ For detailed database management guide, see [DATABASE_GUIDE.md](DATABASE_GUIDE.m
 from tortoise import fields, models
 
 class Category(models.Model):
-    id = fields.IntField(pk=True)
+    id = fields.IntField(primary_key=True)
     name = fields.CharField(max_length=100)
 
 class Product(models.Model):
-    id = fields.IntField(pk=True)
+    id = fields.IntField(primary_key=True)
     title = fields.CharField(max_length=255)
     category = fields.ForeignKeyField('models.Category', related_name='products')
 ```
@@ -136,36 +120,40 @@ class ProductSerializer(ModelSerializer):
         }
 ```
 
-### Views (generic, with FK optimization)
+### Views
 
 ```python
-from rango_api.generics import ListCreateView, RetrieveUpdateDeleteView
+from rango_api import ModelViewSet
 from .models import Product
 from .serializers import ProductSerializer
 
-class ProductListCreateView(ListCreateView):
+class ProductViewSet(ModelViewSet):
     model = Product
     serializer_class = ProductSerializer
-    select_related = ['category']  # optimize FK
-
-class ProductDetailView(RetrieveUpdateDeleteView):
-    model = Product
-    serializer_class = ProductSerializer
-    select_related = ['category']
+    search_fields = ["title"]
+    filter_fields = ["category"]
+    ordering_fields = ["title"]
 ```
+
+Relations listed in the serializer are loaded automatically. Use `select_related`
+and `prefetch_related` for anything deeper.
 
 ### URLs
 
 ```python
-from rango_api.router import Router
-from .views import ProductListCreateView, ProductDetailView
+from rango_api import Router
+from .views import ProductViewSet
 
 router = Router()
-router.add("/products", ProductListCreateView, methods=["GET", "POST"])
-router.add("/products/{id}", ProductDetailView, methods=["GET", "PUT", "PATCH", "DELETE"])
+router.register("/products", ProductViewSet)
 ```
 
+This adds `GET` and `POST /products`, and `GET`, `PUT`, `PATCH` and
+`DELETE /products/{id}`.
+
 ### Test the API
+
+These need `permission_classes = [AllowAny]`, or a login token if the project has users.
 
 - Create category:
 ```bash
@@ -181,39 +169,330 @@ curl -X POST http://127.0.0.1:8000/products \
   -d '{"title":"Phone","category":1}'
 ```
 
-## Extensibility (DRF-like Hooks)
+## Validation
 
-You can override hooks in generic views to customize behavior:
+`Meta.fields` is required, and it is the full list of what a client can see or send.
+Anything else in the request is an error.
 
 ```python
-class ProductListCreateView(ListCreateView):
-    model = Product
-    serializer_class = ProductSerializer
-
-    def get_queryset(self, request):
-        return self.model.all().select_related('category')
-
-    async def before_create(self, request, data: dict) -> dict:
-        # mutate/validate incoming data
-        data.setdefault("title", data.get("title", "Untitled"))
-        return data
-
-    async def after_create(self, request, obj):
-        # side-effects, logging, etc.
-        return obj
-
-class ProductDetailView(RetrieveUpdateDeleteView):
-    model = Product
-    serializer_class = ProductSerializer
-
-    async def before_update(self, request, obj, data: dict) -> dict:
-        # e.g. normalize FK input
-        if 'category' in data and 'category_id' not in data:
-            data['category_id'] = data.pop('category')
-        return data
+class UserSerializer(ModelSerializer):
+    class Meta:
+        model = User
+        fields = ["id", "name", "signup_code", "is_admin"]
+        read_only_fields = ["is_admin"]        # returned, ignored in input
+        write_only_fields = ["signup_code"]    # accepted, never returned
 ```
 
-Available hooks include: `get_queryset`, `filter_queryset`, `before_create`, `perform_create`, `after_create`, `before_update`, `perform_update`, `after_update`, `before_delete`, `perform_delete`, `after_delete`.
+Generated primary keys, `auto_now` and `auto_now_add` fields are always read-only.
+`fields = "__all__"` exposes every column, including sensitive ones.
+
+### Errors
+
+| Status | When | Body |
+|---|---|---|
+| 400 | Invalid fields or query parameters | `{"detail": "Validation failed", "errors": {"title": "This field is required."}}` |
+| 400 | Invalid JSON | `{"detail": "Invalid JSON payload"}` |
+| 401 | Not logged in, or the token is invalid | `{"detail": "Login required"}` |
+| 403 | Logged in but not allowed, or a cross-site request | `{"detail": "You do not have permission to do this"}` |
+| 404 | No such object, or not visible to this request | `{"detail": "Not found"}` |
+| 409 | Duplicate value or protected delete | `{"detail": "Conflicts with existing data"}` |
+| 413 | Request body over `MAX_BODY_SIZE` | |
+| 429 | Over a rate limit; see the `Retry-After` header | `{"detail": "Too many requests"}` |
+
+## Views
+
+### Viewsets
+
+`ModelViewSet` has every endpoint for a model. For a read-only API, set
+`http_methods = ["GET"]`. Add your own URLs with `@action`:
+
+```python
+from rango_api import ModelViewSet, action
+
+class ProductViewSet(ModelViewSet):
+    ...
+
+    @action(detail=True, permission_classes=[IsAdminUser])
+    async def publish(self, request, id):           # POST /products/{id}/publish
+        product = await self.get_object_or_404(request, id)
+        ...
+
+    @action(detail=False, methods=["GET"])
+    async def popular(self, request):               # GET /products/popular
+        ...
+```
+
+An action uses the viewset's permissions unless it sets its own. Load objects with
+`get_object_or_404`: it applies your `get_queryset` and object permissions.
+
+For separate classes, use `ListCreateView` and `RetrieveUpdateDeleteView` with
+`router.add("/products", ProductList, methods=["GET", "POST"])`. Any class with
+`get`, `post` and similar methods also works as a view.
+
+### Lists
+
+`?page=2&page_size=20` paginates. `count` is the total number of matches. Set
+`page_size` and `max_page_size` (both 100 by default) on the view.
+
+Searching, filtering and sorting only work on the fields you list:
+
+```python
+search_fields = ["title", "category__name"]        # ?search=phone
+filter_fields = ["category", "price__gte", "tags__in"]
+                                                   # ?category=3&price__gte=10&tags__in=1,2
+ordering_fields = ["price", "title"]               # ?ordering=-price,title
+ordering = ["-created_at"]                         # the order without ?ordering=
+```
+
+Filters can follow relations (`category__name`) and end in `not`, `in`, `gt`, `gte`,
+`lt`, `lte`, `isnull`, `contains`, `icontains`, `startswith`, `istartswith`,
+`endswith`, `iendswith` or `iexact`. Invalid values are a 400 error. Query parameters
+that you didn't list are ignored. Dates without a time zone are in the project's time
+zone, UTC by default.
+
+### Uploads
+
+```bash
+pip install "rango-api[uploads]"
+```
+
+```python
+from rango_api.uploads import save_upload
+
+class PhotoView:
+    permission_classes = [IsAuthenticated]
+
+    async def post(self, request):
+        name = await save_upload(request, "photo", "media", {".jpg", ".png"})
+        return JSONResponse({"name": name}, status_code=201)
+```
+
+Files get a random name. Only allow types that are safe to serve: `.html` and `.svg`
+files can run scripts in your visitors' browsers. `MAX_BODY_SIZE` (2.5 MB) limits the
+size.
+
+### WebSockets
+
+```bash
+pip install "rango-api[websockets]"
+```
+
+```python
+class ChatView:
+    permission_classes = [IsAuthenticated]
+
+    async def handle(self, websocket):
+        await websocket.accept()
+        while True:
+            text = await websocket.receive_text()
+            await websocket.send_text(f"{websocket.user.username}: {text}")
+
+router.add_websocket("/chat", ChatView)
+```
+
+Login, permissions and rate limits are checked once, when the socket opens. A socket
+that is already open survives a logout. Read-only permissions refuse WebSockets.
+
+### Background work
+
+Starlette's background tasks run after the response is sent:
+
+```python
+from starlette.background import BackgroundTask
+
+return JSONResponse({"detail": "Order placed"}, background=BackgroundTask(send_email, order.id))
+```
+
+They are lost if the server stops, so don't rely on them for payments or other
+important work.
+
+## API Docs (optional)
+
+```bash
+rango adddocs
+```
+
+This adds Swagger UI at `/docs/` and the OpenAPI file at `/docs/openapi.json`. Viewsets
+and generic views describe themselves. For your own methods:
+
+```python
+from rango_api.openapi import describe
+
+@describe(request=OrderSerializer, response=ReceiptSerializer, status=201)
+async def post(self, request):
+```
+
+The docs are public in a project without users, and admin-only in a project with users.
+`RANGO_DEBUG=1` shows them to everyone. The page loads Swagger UI from
+cdn.jsdelivr.net, so it needs internet access.
+
+## Testing your project
+
+```bash
+pip install "rango-api[test]"
+rango test
+```
+
+`startapp` creates a `tests.py` to start from. Each test that uses `client` gets a new,
+empty SQLite database, and never your real one. `run` calls async functions:
+
+```python
+def test_products(client, run):
+    async def create():
+        await Category.create(name="Phones")
+
+    run(create)
+    assert client.get("/shop/categories").json()["count"] == 1
+```
+
+## Users and Login (optional)
+
+A project starts without users, and nothing in the core depends on them.
+
+```bash
+pip install "rango-api[users]"
+rango startproject mysite --with-users   # from the start
+rango addusers                           # or in an existing project
+```
+
+After `addusers`, run `makemigrations` and `migrate` (or `initdb` in a new project),
+then `createsuperuser`. Views without `permission_classes` now require login.
+
+This adds your own `User` model in `apps/users/models.py`. Add columns to it like any
+other model. It also adds these URLs:
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /auth/token` | Log in and get a bearer token (scripts, mobile apps, servers) |
+| `POST /auth/login` | Log in with a session cookie (browsers) |
+| `POST /auth/logout` | End this login |
+| `GET /auth/me` | The current user |
+| `POST /auth/password` | Change password (`current_password`, `new_password`) and log out other devices |
+
+Tokens are random and stored only as hashes in your database. Logging out, changing
+the password or setting `is_active = False` takes effect on the next request.
+
+```bash
+curl -X POST http://127.0.0.1:8000/auth/token \
+  -d '{"username":"admin","password":"your password"}'
+
+curl http://127.0.0.1:8000/blog/categories -H "Authorization: Bearer <token>"
+```
+
+There is no public sign-up by default. To add one:
+
+```python
+class SignupView:
+    permission_classes = [AllowAny]
+    throttles = [RateLimit("5/hour")]
+
+    async def post(self, request):
+        data = await read_json(request)  # from rango_api.generics
+        if not all(isinstance(data.get(k), str) for k in ("username", "password")):
+            raise ValidationError({"detail": "username and password are required"})
+        user = await get_user_model().create_user(data["username"], data["password"])
+        return JSONResponse({"id": user.id}, status_code=201)
+```
+
+Always create users with `create_user`, which checks and hashes the password.
+`get_user_model` is in `rango_api.auth.models`.
+
+To remove users again, delete `"rango_api.auth"` and `"apps.users"` from
+`INSTALLED_APPS`, the two `auth` lines from `project/urls.py`, any foreign keys to
+`User`, and the `apps/users` folder. Then run `makemigrations` and `migrate`, which
+**permanently deletes all users**. On Postgres, `migrate` may say that other objects
+depend on table users. Nothing has changed in that case: in the new migration file, move
+the `DROP TABLE` line for `auth_tokens` above the one for `users`, and run it again.
+
+## Permissions
+
+Every view added with `router.add` checks permissions. Without `permission_classes`:
+
+| Project | Reading | Making changes |
+|---|---|---|
+| Without users | Anyone | Nobody |
+| With users | Login required | Login required |
+
+All listed permissions must pass:
+
+- `AllowAny` - public
+- `ReadOnly` - anyone can read, nobody can make changes
+- `IsAuthenticated` - any logged-in user
+- `IsAdminUser` - users with `is_staff`
+- `IsAuthenticatedOrReadOnly` - anyone can read
+
+```python
+from rango_api import BasePermission
+
+class IsOwner(BasePermission):
+    async def has_object_permission(self, request, view, obj):
+        return obj.owner_id == request.user.pk
+
+class NoteDetailView(RetrieveUpdateDeleteView):
+    model = Note
+    serializer_class = NoteSerializer
+    permission_classes = [IsOwner]
+```
+
+Permissions don't need users. This one checks a secret key that only your own systems
+know:
+
+```python
+import hmac, os
+
+class HasApiKey(BasePermission):
+    async def has_permission(self, request, view):
+        sent = request.headers.get("x-api-key", "")
+        return hmac.compare_digest(sent.encode(), os.environ["API_KEY"].encode())
+```
+
+Object permissions apply to detail views, not to lists. To hide other people's rows
+everywhere, limit the queryset. GET, PUT, PATCH, DELETE and lists all use it:
+
+```python
+class OwnNotes:
+    def get_queryset(self, request):
+        return Note.filter(owner_id=request.user.pk)
+
+class NoteListView(OwnNotes, ListCreateView):
+    model = Note
+    serializer_class = NoteSerializer  # with "owner" in read_only_fields
+
+    async def before_save(self, request, validated_data, obj=None):
+        return {**validated_data, "owner_id": request.user.pk}
+
+class NoteDetailView(OwnNotes, RetrieveUpdateDeleteView):
+    model = Note
+    serializer_class = NoteSerializer
+```
+
+Plain Starlette routes and mounts do **not** go through these checks. Neither do
+WebSockets, unless you add them with `router.add_websocket`.
+
+### Rate limits
+
+```python
+class ReportView:
+    throttles = [RateLimit("10/minute")]
+```
+
+Endpoints that check passwords allow 10 attempts per minute per client. Counts are
+kept in each process's memory, so with several workers the real limit is higher. For
+strict limits, also limit requests in your proxy. Behind a proxy, set uvicorn's
+`--forwarded-allow-ips`, or all visitors will count as one client.
+
+## Hooks
+
+A `ModelViewSet` has all of these.
+
+- **Both views:** `get_queryset`, `filter_queryset`, `before_save`
+- **`ListCreateView`:** `before_create`, `perform_create`, `after_create`
+- **`RetrieveUpdateDeleteView`:** `get_object`, `before_update`, `perform_update`,
+  `after_update`, `before_delete`, `perform_delete`, `after_delete`
+
+`before_create` and `before_update` receive the client's raw data before validation.
+`before_save` receives validated data, so it is the place for values the client must
+not control.
 
 ## Project Structure
 
@@ -224,7 +503,8 @@ myproject/
 │       ├── models.py
 │       ├── serializers.py
 │       ├── views.py
-│       └── urls.py
+│       ├── urls.py
+│       └── tests.py
 ├── project/
 │   ├── settings.py
 │   ├── urls.py
@@ -234,87 +514,72 @@ myproject/
 └── manage.py
 ```
 
-## Basic Usage
-
-### Models
-
-```python
-from tortoise import fields, models
-
-class Post(models.Model):
-    title = fields.CharField(max_length=255)
-    content = fields.TextField()
-    created_at = fields.DatetimeField(auto_now_add=True)
-```
-
-### Serializers
-
-```python
-from rango_api.serializers import ModelSerializer
-from .models import Post
-
-class PostSerializer(ModelSerializer):
-    class Meta:
-        model = Post
-        fields = ["id", "title", "content", "created_at"]
-```
-
-### Views
-
-```python
-from rango_api.generics import ListCreateView, RetrieveUpdateDeleteView
-from .models import Post
-from .serializers import PostSerializer
-
-class PostListCreateView(ListCreateView):
-    model = Post
-    serializer_class = PostSerializer
-
-class PostDetailView(RetrieveUpdateDeleteView):
-    model = Post
-    serializer_class = PostSerializer
-```
-
-### URLs
-
-```python
-from rango_api.router import Router
-from .views import PostListCreateView, PostDetailView
-
-router = Router()
-router.add("/posts", PostListCreateView, methods=["GET", "POST"])
-router.add("/posts/{id}", PostDetailView, methods=["GET", "PUT", "DELETE"])
-```
-
 ## CLI Commands
 
-### Project Management
-- `python manage.py startproject <name>` - Create a new project
-- `python manage.py startapp <name>` - Create a new app
-- `python manage.py runserver [host] [port]` - Start development server
+Use `rango` or `python manage.py`:
 
-### Database Management
-- `python manage.py initdb` - Initialize database and Aerich config (first time only)
-- `python manage.py makemigrations [message]` - Create database migrations
-- `python manage.py migrate` - Apply database migrations
-- `python manage.py migrate_status` - Show migration status
+- `startproject <name> [--with-users]` - Create a new project
+- `addusers` - Add a user model and login to a project
+- `adddocs` - Add API docs to a project
+- `startapp <name>` - Create an app. Never overwrites an existing one
+- `initdb` - Set up migrations and create the tables (once per project)
+- `makemigrations [message]` - Create a migration
+- `migrate` - Apply migrations
+- `migrate_status` - List migrations and show which are pending
+- `createsuperuser` - Create an admin user (needs users)
+- `changepassword <username>` - Set a password and log that user out everywhere
+- `runserver [host] [port]` - Start the development server
+- `test [pytest options]` - Run the project's tests
+- `shell` - Open a Python prompt with your models loaded, where `await` works
+- `check [--deploy]` - Find mistakes in views and settings, and list public views
 
-### Alternative CLI (if installed globally)
-- `rango startproject <name>` - Create a new project
-- `rango startapp <name>` - Create a new app
-- `rango initdb` - Initialize database
-- `rango makemigrations [message]` - Create migrations
-- `rango migrate` - Apply migrations
-- `rango migrate_status` - Show migration status
-- `rango runserver [host] [port]` - Start development server
+Commands exit with a non-zero status when they fail. Set `RANGO_PASSWORD` to skip the
+password prompt in scripts.
 
-## Requirements
+## Settings
 
-- Python 3.8+
-- Starlette
-- Tortoise ORM
-- Aerich (for migrations)
-- Uvicorn
+Settings come from `project/settings.py`, or from the module named by the
+`RANGO_SETTINGS_MODULE` environment variable.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `DEBUG` | `False` | Show tracebacks in responses |
+| `ALLOWED_HOSTS` | `[]` | Host names to serve. Empty means this machine only |
+| `API_TITLE` | `"API"` | Shown in the API docs |
+| `DEFAULT_PERMISSION_CLASSES` | see [Permissions](#permissions) | For views without `permission_classes` |
+| `DEFAULT_RATE_LIMIT` | `None` | For example `"1000/hour"` per client |
+| `MAX_BODY_SIZE` | `2_500_000` | Largest request body in bytes |
+| `AUTH_TOKEN_LIFETIME` | 14 days | A `timedelta` |
+| `PASSWORD_MIN_LENGTH` | `10` | |
+| `SESSION_COOKIE_SECURE` | `None` | `None` means HTTPS only unless `DEBUG` is on |
+| `CORS_ALLOWED_ORIGINS` | `[]` | Websites whose JavaScript may call the API |
+| `CORS_ALLOW_CREDENTIALS` | `False` | Let those websites send the session cookie |
+| `CSRF_TRUSTED_ORIGINS` | `[]` | Other origins that may make changes using the cookie |
+| `HSTS_SECONDS` | `0` | Tell browsers to only use HTTPS |
+
+### Before you deploy
+
+1. Leave `RANGO_DEBUG` unset.
+2. Set `ALLOWED_HOSTS` to your domain.
+3. Serve over HTTPS, then set `HSTS_SECONDS`.
+4. Run `uvicorn project.asgi:app` rather than `runserver`.
+5. Run `rango check --deploy` with your server's environment variables. It finds unsafe
+   settings and lists every view that lets strangers make changes.
+
+## Upgrading an existing project
+
+Views are now read-only until you set `permission_classes` or run `rango addusers`.
+Also set `ALLOWED_HOSTS`.
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
+To test on Postgres, install `.[dev,postgres]` and set `RANGO_TEST_DATABASE_URL`. That
+database is **erased**, and its name must start with `test`.
 
 ## License
 

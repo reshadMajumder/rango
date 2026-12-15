@@ -1,39 +1,37 @@
-#rango/db.py
-from tortoise import Tortoise, run_async
-import os
-import sys
-from pathlib import Path
+"""Database startup and shutdown."""
+import logging
 
-# Add project root to path to import project settings
-project_root = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(project_root))
+from tortoise import Tortoise, connections
 
-async def init_db():
-    """Initialize Tortoise ORM using project settings (no schema generation)."""
-    # Get current working directory to determine project name
-    current_dir = Path.cwd()
-    project_name = current_dir.name
-    
-    try:
-        # Try to import project settings dynamically
-        project_settings_module = f"{project_name}.project.settings"
-        import importlib
-        settings_module = importlib.import_module(project_settings_module)
-        config = settings_module.TORTOISE_ORM
-        print(f"Using project settings: {config}")
-    except (ImportError, AttributeError) as e:
-        print(f"Could not import project settings: {e}")
-        # Fallback to rango settings
-        from rango.settings import TORTOISE_ORM
-        config = TORTOISE_ORM
-        print(f"Using rango settings: {config}")
-    
-    # Initialize Tortoise ORM (connections only)
-    await Tortoise.init(config=config)
+from .conf import settings
+from .exceptions import ImproperlyConfigured
 
-def init_db_sync():
-    run_async(init_db)
+logger = logging.getLogger(__name__)
+
+
+def get_db_config() -> dict:
+    """The ``TORTOISE_ORM`` setting."""
+    if not settings.TORTOISE_ORM:
+        raise ImproperlyConfigured(
+            "No TORTOISE_ORM setting found. Run from the project folder, set "
+            "RANGO_SETTINGS_MODULE, or pass db_config to RangoApp."
+        )
+    return settings.TORTOISE_ORM
+
+
+async def init_db(config=None):
+    """Initialise the ORM and check that every database answers.
+
+    Tables are not created: use migrations for that.
+    """
+    # Requests run in different tasks from startup, so the ORM state must be shared.
+    await Tortoise.init(config=config or get_db_config(), _enable_global_fallback=True)
+    # Tortoise connects lazily, which would let the app start without a database.
+    for connection in connections.all():
+        await connection.execute_query("SELECT 1")
+    logger.info("Database ready")
+
 
 async def close_db():
-    """Close all Tortoise ORM connections."""
+    """Close all database connections."""
     await Tortoise.close_connections()

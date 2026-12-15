@@ -1,58 +1,69 @@
-#rango/core.py
+"""The Rango application."""
+from contextlib import asynccontextmanager
+
 from starlette.applications import Starlette
-from starlette.middleware import Middleware
+
+from .conf import settings
+from .db import close_db, init_db
+from .exceptions import default_exception_handlers
+from .middleware import security_middleware
 from .router import Router
 
+
 class RangoApp(Starlette):
-    """Main Rango app wrapper."""
-    def __init__(self, debug: bool = False):
-        self.debug = debug
-        self.router_obj = Router()
-        self._router_mounted = False
-        self._middleware_list = []
+    """A Starlette app with a database lifecycle, JSON errors and secure defaults.
 
-        async def lifespan(app):
-            # Startup: initialize DB
+    Host checking, CORS, security headers and the body size limit come from the
+    project settings.
+
+    :param debug: show tracebacks in responses. Defaults to the DEBUG setting.
+    :param db_config: Tortoise config. Defaults to ``TORTOISE_ORM`` in the settings.
+    :param use_db: set to False for an app without a database.
+
+    Other options are passed to Starlette.
+    """
+
+    def __init__(
+        self, debug=None, *, db_config=None, use_db=True, lifespan=None,
+        exception_handlers=None, middleware=None, **options,
+    ):
+        @asynccontextmanager
+        async def rango_lifespan(app):
             try:
-                from .db import init_db
-                await init_db()
-            except Exception as e:
-                print(f"Database initialization error: {e}")
-            yield
-            # Shutdown: close DB
-            try:
-                from .db import close_db
-                await close_db()
-            except Exception as e:
-                print(f"Database close error: {e}")
+                if use_db:
+                    await init_db(db_config)  # a failure here must stop the server
+                if lifespan is None:
+                    yield
+                else:
+                    async with lifespan(app) as state:
+                        yield state
+            finally:
+                if use_db:
+                    await close_db()
 
-        # Initialize Starlette with empty routes and middleware and lifespan
-        super().__init__(routes=[], middleware=[], lifespan=lifespan)
+        options.setdefault("max_body_size", settings.MAX_BODY_SIZE)
+        super().__init__(
+            debug=settings.DEBUG if debug is None else debug,
+            middleware=[*security_middleware(), *(middleware or [])],
+            lifespan=rango_lifespan,
+            exception_handlers={
+                **default_exception_handlers, **(exception_handlers or {})
+            },
+            **options,
+        )
 
-    def add_view(self, path: str, view_class, methods=None):
-        self.router_obj.add(path, view_class, methods or ["GET"])
+    def add_view(self, path: str, view_class, methods=None, name=None):
+        router = Router()
+        router.add(path, view_class, methods, name)
+        self.include_router(router)
 
-    def include_router(self, router):
-        """Include a router and mount it to the Starlette app."""
-        self.router_obj.include(router)
-        # Mount the router to the Starlette app only once
-        if not self._router_mounted:
-            # Add all routes from router_obj to the Starlette app
-            self.routes.extend(self.router_obj.routes)
-            self._router_mounted = True
-
-    def add_middleware(self, middleware_class, **options):
-        """Add middleware directly to the Starlette app."""
-        super().add_middleware(middleware_class, **options)
-
-    def _build_app_with_middleware(self):
-        """No-op: middleware is applied directly to this app."""
-        return self
-
-    # Use Starlette's default __call__ with lifespan; no override needed
+    def include_router(self, router, prefix: str = ""):
+        """Add every route of a Router (or list of Starlette routes) to the app."""
+        collected = Router()
+        collected.include(router, prefix)
+        self.router.routes.extend(collected.routes)
 
     def run(self, host="127.0.0.1", port=8000):
         import uvicorn
-        # Use the app with middleware applied
-        app_with_middleware = self._build_app_with_middleware()
-        uvicorn.run(app_with_middleware, host=host, port=port)
+
+        uvicorn.run(self, host=host, port=port)

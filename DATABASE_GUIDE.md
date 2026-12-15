@@ -42,7 +42,7 @@ The framework is designed to be production-safe:
 
 - **No automatic migrations**: Database schema changes must be explicitly applied
 - **Manual migration control**: You control when and how migrations are applied
-- **Automatic DB connection**: Database connection is initialized on first request
+- **Checked DB connection**: The server connects on startup and stops if it can't
 - **Migration tracking**: Aerich tracks applied migrations
 - **Rollback support**: Aerich supports migration rollbacks
 
@@ -59,7 +59,7 @@ The framework is designed to be production-safe:
 
 ```bash
 # 1. Create a new project
-python manage.py startproject myproject
+rango startproject myproject
 cd myproject
 
 # 2. Create an app
@@ -89,20 +89,67 @@ For advanced database operations, you can use Aerich directly:
 # Show migration history
 aerich history
 
-# Rollback to a specific migration
-aerich downgrade <migration_name>
+# Undo the last migration
+aerich downgrade
 
-# Show current migration status
-aerich status
+# Show migrations that are not applied yet
+aerich heads
 
 # Create migration without applying
 aerich migrate --name "migration_name"
-
-# Apply specific migration
-aerich upgrade <migration_name>
 ```
 
-### 7. Best Practices
+### 7. SQLite and Postgres
+
+New projects use SQLite, which needs no setup. For anything you plan to deploy, develop
+on Postgres too, because SQLite cannot make every schema change:
+
+```bash
+pip install "rango-api[postgres]"
+export DATABASE_URL=postgres://user:password@localhost:5432/mydb
+```
+
+Migrations are written for one kind of database. After switching, delete the
+`migrations/` folder and run `initdb` again on the new, empty database.
+
+| Change to an existing table | SQLite | Postgres |
+|---|---|---|
+| Add a column that is nullable or has a `default` | Yes | Yes |
+| Remove a column, add an index, add a model | Yes | Yes |
+| Change a column's type, length or `null` | No: `makemigrations` fails, nothing changes | Yes |
+| Add a foreign key | Only by editing the migration, see below | Yes |
+
+A required column needs a `default`. `db_default` alone does not work.
+
+#### Adding a foreign key on SQLite
+
+After `makemigrations`, and **before** `migrate`, open the new file in
+`migrations/models/`. In `upgrade`, join the two statements
+
+```sql
+ALTER TABLE "books" ADD "author_id" INT;
+ALTER TABLE "books" ADD CONSTRAINT "fk_..." FOREIGN KEY ("author_id") REFERENCES "author" ("id") ON DELETE CASCADE;
+```
+
+into one:
+
+```sql
+ALTER TABLE "books" ADD "author_id" INT REFERENCES "author" ("id") ON DELETE CASCADE;
+```
+
+In `downgrade`, delete the `DROP FOREIGN KEY` line. Then run `migrate`.
+
+If you already ran `migrate` and it failed, the column was added without its foreign
+key. Remove it with `ALTER TABLE "books" DROP COLUMN "author_id";`, then edit the file
+as above and run `migrate` again.
+
+#### Don't use `tortoise migrate`
+
+Tortoise ORM 1.x has its own migration commands, and may recommend them. Rango does not
+use them. With Tortoise 1.1.9 on SQLite, removing or changing a column of a table also
+**deletes the rows in other tables that point to it**, and still reports success.
+
+### 8. Best Practices
 
 1. **Always create migrations** after model changes
 2. **Test migrations** in development before production
@@ -110,7 +157,7 @@ aerich upgrade <migration_name>
 4. **Use descriptive migration names** for better tracking
 5. **Review migration files** before applying them
 
-### 8. Troubleshooting
+### 9. Troubleshooting
 
 #### Database not initialized error:
 ```bash
@@ -123,7 +170,7 @@ python manage.py initdb
 python manage.py migrate_status
 
 # Resolve conflicts manually
-aerich status
+aerich heads
 ```
 
 #### Reset database (development only):

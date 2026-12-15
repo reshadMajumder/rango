@@ -1,230 +1,246 @@
+"""Generic CRUD views."""
+import json
+import re
 
-#rango.generics.py
-from starlette.responses import JSONResponse
+from pydantic import TypeAdapter
+from pydantic import ValidationError as PydanticValidationError
 from starlette.exceptions import HTTPException
-from .serializers import ModelSerializer
-from tortoise import fields
-from typing import Any
-from typing import List, Optional
-import logging
+from starlette.responses import JSONResponse
+from tortoise.expressions import Q
+from tortoise.fields.relational import ForeignKeyFieldInstance, ManyToManyFieldInstance
+from tortoise.transactions import in_transaction
 
-logger = logging.getLogger(__name__)
+from .exceptions import ValidationError
+from .filters import apply_filters, apply_ordering, find_column, limit_to
+from .permissions import check_object_access
+from .serializers import python_type
 
-class ListCreateView:
+# Keeps page * page_size inside what every database accepts as an offset.
+MAX_PAGE = 1_000_000_000
+
+
+# An escaped NUL character. Postgres cannot store one in text.
+_NUL = re.compile(rb"(?<!\\)(?:\\\\)*\\u0000")
+
+
+def _reject_constant(name):
+    raise ValueError(f"{name} is not valid JSON")
+
+
+async def read_json(request) -> dict:
+    """Read a JSON object from the request body."""
+    try:
+        body = await request.body()
+        data = json.loads(body, parse_constant=_reject_constant)
+        if b"\\ud" in body.lower():  # half an emoji can't be stored or sent back
+            json.dumps(data, ensure_ascii=False).encode()
+        if _NUL.search(body):
+            raise ValueError("NUL character")
+    except (ValueError, RecursionError):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Expected a JSON object")
+    return data
+
+
+class GenericView:
+    """Shared behaviour. Every read and write goes through ``get_queryset``."""
+
     model = None
     serializer_class = None
-    prefetch_related = []  # List of related fields to prefetch
-    select_related = []    # List of foreign key fields to select_related
+    # permission_classes, authentication_classes and throttles can be set on any
+    # view. Without them the project's defaults apply: login required,
+    # or read-only in a project without users.
+    # Relations in the serializer's fields are loaded automatically.
+    # Use these for anything further.
+    select_related = []
+    prefetch_related = []
 
-    # ---- Helpers to detect field kinds without importing internal classes ----
-    def _get_model_field(self, field_name: str):
-        return getattr(self.model, "_meta").fields_map.get(field_name)
-
-    def _is_fk_field(self, field_obj: Any) -> bool:
-        # Tortoise uses ForeignKeyFieldInstance for FK descriptors in _meta.fields_map
-        return bool(field_obj) and field_obj.__class__.__name__.endswith("ForeignKeyFieldInstance")
-
-    def _is_m2m_field(self, field_obj: Any) -> bool:
-        # Tortoise uses ManyToManyFieldInstance for M2M descriptors in _meta.fields_map
-        return bool(field_obj) and field_obj.__class__.__name__.endswith("ManyToManyFieldInstance")
-
-    def _is_text_field(self, field_obj: Any) -> bool:
-        name = getattr(field_obj.__class__, "__name__", "")
-        return name in ("CharField", "TextField")
-
-    # ----------------------------
-    # Extensibility hooks (override in subclasses)
-    # ----------------------------
+    # ---- Hooks ----
     def get_base_queryset(self):
         return self.model.all()
 
     def get_queryset(self, request):
+        """Override to limit which rows this request may read, change or delete."""
         return self.get_base_queryset()
 
     async def filter_queryset(self, request, queryset):
         return queryset
 
+    async def before_save(self, request, validated_data: dict, obj=None) -> dict:
+        """Add server-controlled values, such as ``owner_id``, after validation.
+
+        ``obj`` is None when creating.
+        """
+        return validated_data
+
     def serialize(self, objects, many: bool):
         return self.serializer_class(objects, many=many).data
 
+    # ---- Internals ----
+    def _with_relations(self, query):
+        single, multiple = self.serializer_class.relations()
+        select = dict.fromkeys([*single, *self.select_related])
+        prefetch = dict.fromkeys([*multiple, *self.prefetch_related])
+        if select:
+            query = query.select_related(*select)
+        if prefetch:
+            query = query.prefetch_related(*prefetch)
+        return query
+
+    async def _serialize_saved(self, obj):
+        fresh = await self._with_relations(self.model.filter(pk=obj.pk)).first()
+        return self.serialize(fresh, many=False)
+
+    async def _validate(self, data, obj=None, partial=False) -> dict:
+        serializer = self.serializer_class(instance=obj, data=data, partial=partial)
+        if not serializer.is_valid():
+            raise ValidationError(serializer.errors)
+        await self._check_relations(serializer.validated_data)
+        return serializer.validated_data
+
+    async def _check_relations(self, validated_data: dict):
+        """Check that every referenced object exists."""
+        errors = {}
+        for name, field in self.model._meta.fields_map.items():
+            if isinstance(field, ForeignKeyFieldInstance):
+                value = validated_data.get(field.source_field)
+                if value is None:
+                    continue
+                lookup = {field.to_field_instance.model_field_name: value}
+                if not await field.related_model.filter(**lookup).exists():
+                    errors[name] = f"Object with id {value} does not exist."
+            elif isinstance(field, ManyToManyFieldInstance) and validated_data.get(name):
+                wanted = set(validated_data[name])
+                found = await field.related_model.filter(pk__in=wanted).count()
+                if found != len(wanted):
+                    errors[name] = "One or more related objects do not exist."
+        if errors:
+            raise ValidationError(errors)
+
+    async def _save(self, obj, validated_data: dict):
+        """Create (``obj`` is None) or update, with many-to-many links, atomically."""
+        fields_map = self.model._meta.fields_map
+        values, links = {}, {}
+        for name, value in validated_data.items():
+            is_link = isinstance(fields_map.get(name), ManyToManyFieldInstance)
+            (links if is_link else values)[name] = value
+
+        async with in_transaction(self.model._meta.default_connection):
+            if obj is None:
+                obj = await self.model.create(**values)
+            elif values:
+                await obj.update_from_dict(values).save()
+            for name, ids in links.items():
+                relation = getattr(obj, name)
+                await relation.clear()
+                if ids:
+                    related = fields_map[name].related_model
+                    await relation.add(*await related.filter(pk__in=ids))
+        return obj
+
+
+class ListCreateView(GenericView):
+    page_size = 100
+    max_page_size = 100
+    # Columns that ?search= looks in. Empty means search is off.
+    search_fields = []
+    # Filters to allow, such as "category", "price__gte" or "category__name__icontains".
+    filter_fields = []
+    # Columns that ?ordering= may use, and the order without it, such as ["-price"].
+    ordering_fields = []
+    ordering = []
+
     async def before_create(self, request, data: dict) -> dict:
+        """Change the client's raw data before it is validated."""
         return data
 
     async def perform_create(self, validated_data: dict):
-        # Default: create handling relations
-        return await self._create_with_relations(validated_data)
+        return await self._save(None, validated_data)
 
     async def after_create(self, request, obj):
         return obj
 
     async def get(self, request):
-        """Get list of objects with optional filtering and pagination."""
-        # Parse query parameters
-        page = int(request.query_params.get('page', 1))
-        page_size = int(request.query_params.get('page_size', 100))
-        search = request.query_params.get('search', None)
-        
-        # Build query
+        page = self._positive_int(request, "page", 1, MAX_PAGE)
+        page_size = min(
+            self._positive_int(request, "page_size", self.page_size), self.max_page_size
+        )
+        if any("\0" in value for value in request.query_params.values()):
+            raise HTTPException(status_code=400, detail="Invalid query parameter")
         query = self.get_queryset(request)
-        
-        # Apply select_related for foreign keys
-        if self.select_related:
-            query = query.select_related(*self.select_related)
-        
-        # Apply prefetch_related for many-to-many and reverse foreign keys
-        if self.prefetch_related:
-            query = query.prefetch_related(*self.prefetch_related)
-        
-        # Apply search if provided and additional filtering
+        search = request.query_params.get("search")
         if search:
             query = await self._apply_search(query, search)
+        query = apply_filters(request, query, self.model, self.filter_fields)
         query = await self.filter_queryset(request, query)
-        
-        # Apply pagination
-        offset = (page - 1) * page_size
-        objects = await query.offset(offset).limit(page_size)
-        
-        # Serialize with proper foreign key handling
+
+        count = await query.count()
+        query = apply_ordering(
+            request, query, self.model, self.ordering_fields, self.ordering
+        )
+        rows = self._with_relations(query).offset((page - 1) * page_size).limit(page_size)
         return JSONResponse({
-            'results': self.serialize(objects, many=True),
-            'page': page,
-            'page_size': page_size,
-            'count': len(objects)
+            "results": self.serialize(await rows, many=True),
+            "page": page,
+            "page_size": page_size,
+            "count": count,
         })
 
     async def post(self, request):
-        """Create a new object with foreign key validation."""
-        try:
-            data = await request.json()
-        except Exception:
-            raise HTTPException(status_code=400, detail="Invalid JSON payload")
-        
-        # Hooks + validation
-        data = await self.before_create(request, data)
-        await self._validate_foreign_keys(data)
-        
-        serializer = self.serializer_class(data=data)
-        if serializer.is_valid():
-            # Create the object (overrideable)
-            obj = await self.perform_create(serializer.validated_data)
-            obj = await self.after_create(request, obj)
-            
-            # Fetch the created object with relations for serialization
-            obj_with_relations = await self._get_object_with_relations(obj.id)
-            return JSONResponse(self.serializer_class(obj_with_relations).data, status_code=201)
-        
-        # Return JSON error payload for validation errors
-        return JSONResponse({"errors": serializer.errors}, status_code=400)
+        data = await self.before_create(request, await read_json(request))
+        validated = await self.before_save(request, await self._validate(data))
+        obj = await self.perform_create(validated)
+        obj = await self.after_create(request, obj)
+        return JSONResponse(await self._serialize_saved(obj), status_code=201)
 
     async def _apply_search(self, query, search_term: str):
-        """Apply search functionality to the query."""
-        # This is a basic implementation - can be overridden in subclasses
-        # Look for text fields to search in
-        search_fields = []
-        for field_name, field in self.model._meta.fields_map.items():
-            if self._is_text_field(field):
-                search_fields.append(field_name)
-        
-        if search_fields:
-            # Create OR conditions for search
-            from tortoise.expressions import Q
-            search_conditions = Q()
-            for field in search_fields:
-                search_conditions |= Q(**{f"{field}__icontains": search_term})
-            query = query.filter(search_conditions)
-        
-        return query
+        if not self.search_fields:
+            raise HTTPException(status_code=400, detail="Search is not available here")
+        columns = [find_column(self.model, name) for name in self.search_fields]
+        condition = Q(
+            *(Q(**{f"{column.key}__icontains": search_term}) for column in columns),
+            join_type=Q.OR,
+        )
+        return limit_to(
+            query, self.model, condition, any(column.to_many for column in columns)
+        )
 
-    async def _validate_foreign_keys(self, data: dict):
-        """Validate that foreign key references exist."""
-        for field_name, field_value in data.items():
-            # support both "category" and "category_id"
-            base_name = field_name[:-3] if field_name.endswith("_id") else field_name
-            model_field = self._get_model_field(base_name)
-
-            if self._is_fk_field(model_field) and field_value is not None:
-                # Check if the referenced object exists
-                related_model = model_field.related_model
-                if isinstance(field_value, dict) and 'id' in field_value:
-                    field_value = field_value['id']
-                
-                exists = await related_model.filter(id=field_value).exists()
-                if not exists:
-                    raise HTTPException(
-                        status_code=400, 
-                        detail=f"Related object with id {field_value} does not exist for field {base_name}"
-                    )
-
-    async def _create_with_relations(self, validated_data: dict):
-        """Create object and handle many-to-many relations."""
-        # Separate many-to-many fields
-        many_to_many_data = {}
-        regular_data = {}
-        
-        for field_name, value in validated_data.items():
-            base_name = field_name[:-3] if field_name.endswith("_id") else field_name
-            model_field = self._get_model_field(base_name)
-
-            if self._is_m2m_field(model_field):
-                many_to_many_data[base_name] = value
-            elif self._is_fk_field(model_field):
-                fk_id = value['id'] if isinstance(value, dict) and 'id' in value else value
-                regular_data[f"{base_name}_id"] = fk_id
-            else:
-                regular_data[field_name] = value
-        
-        # Create the object
-        obj = await self.model.create(**regular_data)
-        
-        # Handle many-to-many relationships
-        for field_name, related_ids in many_to_many_data.items():
-            if related_ids:
-                related_field = getattr(obj, field_name)
-                await related_field.add(*related_ids)
-        
-        return obj
-
-    async def _get_object_with_relations(self, obj_id: int):
-        """Get object with all relations prefetched."""
-        query = self.model.filter(id=obj_id)
-        
-        if self.select_related:
-            query = query.select_related(*self.select_related)
-        
-        if self.prefetch_related:
-            query = query.prefetch_related(*self.prefetch_related)
-        
-        return await query.first()
+    @staticmethod
+    def _positive_int(request, name: str, default: int, maximum=None) -> int:
+        raw = request.query_params.get(name)
+        if raw is None:
+            return default
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+        if value < 1 or (maximum and value > maximum):
+            raise ValidationError({name: "Must be a positive whole number in range."})
+        return value
 
 
-class RetrieveUpdateDeleteView:
-    model = None
-    serializer_class = None
-    prefetch_related = []  # List of related fields to prefetch
-    select_related = []    # List of foreign key fields to select_related
+class RetrieveUpdateDeleteView(GenericView):
+    async def get_object(self, request, id):
+        """Return the object this request may act on, or None for a 404.
 
-    # ----------------------------
-    # Extensibility hooks (override in subclasses)
-    # ----------------------------
-    # Helpers (duplicated from ListCreateView for isolation)
-    def _get_model_field(self, field_name: str):
-        return getattr(self.model, "_meta").fields_map.get(field_name)
-
-    def _is_fk_field(self, field_obj: Any) -> bool:
-        return bool(field_obj) and field_obj.__class__.__name__.endswith("ForeignKeyFieldInstance")
-
-    def _is_m2m_field(self, field_obj: Any) -> bool:
-        return bool(field_obj) and field_obj.__class__.__name__.endswith("ManyToManyFieldInstance")
-
-    async def get_object(self, request, id: int):
-        return await self._get_object_with_relations(id)
+        GET, PUT, PATCH and DELETE all use this.
+        """
+        try:
+            pk = TypeAdapter(python_type(self.model._meta.pk)).validate_python(id)
+        except PydanticValidationError:
+            return None
+        if isinstance(pk, str) and "\0" in pk:
+            return None
+        query = await self.filter_queryset(request, self.get_queryset(request))
+        return await self._with_relations(query.filter(pk=pk)).first()
 
     async def before_update(self, request, obj, data: dict) -> dict:
+        """Change the client's raw data before it is validated."""
         return data
 
     async def perform_update(self, obj, validated_data: dict):
-        await self._update_with_relations(obj, validated_data)
-        return obj
+        return await self._save(obj, validated_data)
 
     async def after_update(self, request, obj):
         return obj
@@ -235,136 +251,43 @@ class RetrieveUpdateDeleteView:
     async def perform_delete(self, obj):
         await obj.delete()
 
-    async def after_delete(self, request, obj_id: int):
+    async def after_delete(self, request, obj_id):
         return None
 
-    async def get(self, request, id: int):
-        """Retrieve a single object with relations."""
+    async def get_object_or_404(self, request, id):
+        """``get_object``, plus the object permissions. Use it in your own methods."""
         obj = await self.get_object(request, id)
-        if not obj:
+        if obj is None:
             raise HTTPException(status_code=404, detail="Not found")
-        return JSONResponse(self.serializer_class(obj).data)
+        await check_object_access(request, self, obj)
+        return obj
 
-    async def put(self, request, id: int):
-        """Update an object with foreign key validation."""
-        obj = await self.model.filter(id=id).first()
-        if not obj:
-            raise HTTPException(status_code=404, detail="Not found")
-        
-        try:
-            data = await request.json()
-        except Exception:
-            raise HTTPException(status_code=400, detail="Invalid JSON payload")
-        # Hooks + validation
-        data = await self.before_update(request, obj, data)
-        await self._validate_foreign_keys(data)
-        
-        serializer = self.serializer_class(data=data, instance=obj)
-        if serializer.is_valid():
-            # Update (overrideable)
-            obj = await self.perform_update(obj, serializer.validated_data)
-            obj = await self.after_update(request, obj)
-            
-            # Fetch the updated object with relations for serialization
-            obj_with_relations = await self._get_object_with_relations(obj.id)
-            return JSONResponse(self.serializer_class(obj_with_relations).data)
-        
-        # Return JSON error payload for validation errors
-        return JSONResponse({"errors": serializer.errors}, status_code=400)
+    async def get(self, request, id):
+        obj = await self.get_object_or_404(request, id)
+        if type(self).get_object is RetrieveUpdateDeleteView.get_object:
+            return JSONResponse(self.serialize(obj, many=False))
+        # A custom get_object may not have loaded the relations.
+        return JSONResponse(await self._serialize_saved(obj))
 
-    async def patch(self, request, id: int):
-        """Partial update of an object."""
-        obj = await self.model.filter(id=id).first()
-        if not obj:
-            raise HTTPException(status_code=404, detail="Not found")
-        
-        try:
-            data = await request.json()
-        except Exception:
-            raise HTTPException(status_code=400, detail="Invalid JSON payload")
-        # Hooks + validation
-        data = await self.before_update(request, obj, data)
-        await self._validate_foreign_keys(data)
-        
-        serializer = self.serializer_class(data=data, instance=obj, partial=True)
-        if serializer.is_valid():
-            obj = await self.perform_update(obj, serializer.validated_data)
-            obj = await self.after_update(request, obj)
-            
-            # Fetch the updated object with relations for serialization
-            obj_with_relations = await self._get_object_with_relations(obj.id)
-            return JSONResponse(self.serializer_class(obj_with_relations).data)
-        
-        # Return JSON error payload for validation errors
-        return JSONResponse({"errors": serializer.errors}, status_code=400)
+    async def put(self, request, id):
+        return await self._update(request, id, partial=False)
 
-    async def delete(self, request, id: int):
-        """Delete an object."""
-        obj = await self.model.filter(id=id).first()
-        if not obj:
-            raise HTTPException(status_code=404, detail="Not found")
+    async def patch(self, request, id):
+        return await self._update(request, id, partial=True)
+
+    async def _update(self, request, id, partial: bool):
+        obj = await self.get_object_or_404(request, id)
+        data = await self.before_update(request, obj, await read_json(request))
+        validated = await self._validate(data, obj, partial)
+        validated = await self.before_save(request, validated, obj)
+        obj = await self.perform_update(obj, validated)
+        obj = await self.after_update(request, obj)
+        return JSONResponse(await self._serialize_saved(obj))
+
+    async def delete(self, request, id):
+        obj = await self.get_object_or_404(request, id)
+        obj_id = obj.pk
         await self.before_delete(request, obj)
         await self.perform_delete(obj)
-        await self.after_delete(request, id)
+        await self.after_delete(request, obj_id)
         return JSONResponse({"detail": "Deleted"})
-
-    async def _validate_foreign_keys(self, data: dict):
-        """Validate that foreign key references exist."""
-        for field_name, field_value in data.items():
-            # support both "field" and "field_id"
-            base_name = field_name[:-3] if field_name.endswith("_id") else field_name
-            model_field = self._get_model_field(base_name)
-
-            if self._is_fk_field(model_field) and field_value is not None:
-                related_model = model_field.related_model
-                if isinstance(field_value, dict) and 'id' in field_value:
-                    field_value = field_value['id']
-                exists = await related_model.filter(id=field_value).exists()
-                if not exists:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Related object with id {field_value} does not exist for field {base_name}"
-                    )
-
-    async def _update_with_relations(self, obj, validated_data: dict):
-        """Update object and handle many-to-many relations."""
-        # Separate many-to-many fields
-        many_to_many_data = {}
-        regular_data = {}
-        
-        for field_name, value in validated_data.items():
-            base_name = field_name[:-3] if field_name.endswith("_id") else field_name
-            model_field = self._get_model_field(base_name)
-
-            if self._is_m2m_field(model_field):
-                many_to_many_data[base_name] = value
-            elif self._is_fk_field(model_field):
-                fk_id = value['id'] if isinstance(value, dict) and 'id' in value else value
-                regular_data[f"{base_name}_id"] = fk_id
-            else:
-                regular_data[field_name] = value
-        
-        # Update regular fields
-        for field_name, value in regular_data.items():
-            setattr(obj, field_name, value)
-        await obj.save()
-        
-        # Handle many-to-many relationships
-        for field_name, related_ids in many_to_many_data.items():
-            related_field = getattr(obj, field_name)
-            # Clear existing relations and add new ones
-            await related_field.clear()
-            if related_ids:
-                await related_field.add(*related_ids)
-
-    async def _get_object_with_relations(self, obj_id: int):
-        """Get object with all relations prefetched."""
-        query = self.model.filter(id=obj_id)
-        
-        if self.select_related:
-            query = query.select_related(*self.select_related)
-        
-        if self.prefetch_related:
-            query = query.prefetch_related(*self.prefetch_related)
-        
-        return await query.first()

@@ -1,7 +1,6 @@
 include README.md
 include LICENSE
-include requirements.txt
-include manage.py
+include DATABASE_GUIDE.md
 recursive-include rango_api *.py
-recursive-exclude * __pycache__
-recursive-exclude * *.py[co]
+recursive-include tests *.py
+global-exclude __pycache__ *.py[co]

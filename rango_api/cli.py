@@ -1,287 +1,638 @@
-#!/usr/bin/env python3
-"""
-Rango Framework CLI
------------------------------------
-Usage:
-    rango startproject myproject
-    rango startapp blog
-    rango makemigrations
-    rango migrate
-    rango runserver
-"""
-import typer
+"""The ``rango`` command line tool."""
+import ast
+import asyncio
+import importlib
+import importlib.util
+import keyword
 import os
+import re
 import subprocess
-import shutil
+import sys
+from pathlib import Path
+from typing import Optional
+
+import typer
+from tortoise.exceptions import IntegrityError, OperationalError
+from tortoise.exceptions import ValidationError as ORMValidationError
+
+from .conf import settings
+from .db import close_db, init_db
+from .exceptions import ImproperlyConfigured, ValidationError
+
+cli = typer.Typer(help="Rango Framework management CLI", no_args_is_help=True)
+
+
+def _fail(message: str):
+    typer.echo(f"Error: {message}", err=True)
+    raise typer.Exit(code=1)
+
+
+def _run(*args: str):
+    """Run a Python module as a command, passing on its failure if it has one."""
+    code = subprocess.run([sys.executable, "-m", *args], check=False).returncode
+    if code:
+        raise typer.Exit(code=code)
+
+
+def _require_project() -> Path:
+    path = Path.cwd()
+    if not (path / "project" / "settings.py").exists():
+        _fail("not in a Rango project (project/settings.py not found)")
+    return path
+
+
+# ----------------------------
+# PROJECT TEMPLATES
+# ----------------------------
+SETTINGS = '''\
+import os
 from pathlib import Path
 
-cli = typer.Typer(help="Rango Framework management CLI - Django-like commands for Starlette-based apps")
+BASE_DIR = Path(__file__).resolve().parent.parent
 
-def _update_project_settings(project_path: Path, app_name: str):
-    """Update project settings to include the new app."""
-    settings_file = project_path / "project" / "settings.py"
-    if not settings_file.exists():
-        return
-    
-    content = settings_file.read_text()
-    
-    # Add app to INSTALLED_APPS
-    if f'"apps.{app_name}"' not in content:
-        if "INSTALLED_APPS = []" in content:
-            content = content.replace("INSTALLED_APPS = []", f'INSTALLED_APPS = ["apps.{app_name}"]')
-        elif "INSTALLED_APPS = [" in content:
-            # Find the closing bracket and add the new app
-            lines = content.split('\n')
-            for i, line in enumerate(lines):
-                if "INSTALLED_APPS = [" in line:
-                    # Look for the closing bracket
-                    for j in range(i, len(lines)):
-                        if "]" in lines[j] and f'"apps.{app_name}"' not in content:
-                            lines[j] = lines[j].replace("]", f'    "apps.{app_name}",\n]')
-                            content = '\n'.join(lines)
-                            break
-                    break
-    
-    # Add model to TORTOISE_ORM
-    model_path = f'"apps.{app_name}.models"'
-    if model_path not in content:
-        if "'models':['aerich.models']" in content:
-            content = content.replace("'models':['aerich.models']", f"'models':['aerich.models',{model_path}]")
-    
-    settings_file.write_text(content)
+# Shows tracebacks in responses. Enable only on your own machine: RANGO_DEBUG=1
+DEBUG = os.environ.get("RANGO_DEBUG") == "1"
 
-def _update_project_urls(project_path: Path, app_name: str):
-    """Update project URLs to include the new app router."""
-    urls_file = project_path / "project" / "urls.py"
-    if not urls_file.exists():
-        return
-    
-    content = urls_file.read_text()
-    
-    # Add import for the new app router
-    import_line = f"from apps.{app_name}.urls import router as {app_name}_router"
-    if import_line not in content:
-        lines = content.split('\n')
-        # Add import after existing imports
-        for i, line in enumerate(lines):
-            if line.startswith("from ") and "import" in line:
-                continue
-            else:
-                lines.insert(i, import_line)
-                break
-        content = '\n'.join(lines)
-    
-    # Add router inclusion
-    include_line = f"router.include({app_name}_router)"
-    if include_line not in content:
-        content += f"\n{include_line}\n"
-    
-    urls_file.write_text(content)
+# The host names this site is served from, e.g. ALLOWED_HOSTS=example.com,www.example.com
+# While empty, only requests from this machine are accepted.
+ALLOWED_HOSTS = [h for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h]
+
+# Websites whose JavaScript may call this API, e.g. ["https://app.example.com"]
+CORS_ALLOWED_ORIGINS = []
+
+DATABASE_URL = os.environ.get("DATABASE_URL", f"sqlite://{BASE_DIR / 'db.sqlite3'}")
+
+INSTALLED_APPS = []
+
+TORTOISE_ORM = {
+    "connections": {"default": DATABASE_URL},
+    "apps": {
+        "models": {
+            "models": ["aerich.models", *[f"{app}.models" for app in INSTALLED_APPS]],
+            "default_connection": "default",
+        }
+    },
+}
+'''
+
+PROJECT_URLS = '''\
+from rango_api.router import Router
+from .views import HomeView
+
+router = Router()
+router.add("/", HomeView, methods=["GET"])
+'''
+
+PROJECT_VIEWS = '''\
+from rango_api.permissions import AllowAny
+from starlette.responses import JSONResponse
+
+
+class HomeView:
+    permission_classes = [AllowAny]
+
+    async def get(self, request):
+        return JSONResponse({"message": "Welcome to Rango Framework!"})
+'''
+
+ASGI = '''\
+from rango_api import RangoApp
+
+from project.urls import router
+
+app = RangoApp()  # configured by project/settings.py
+app.include_router(router)
+'''
+
+MAIN = '''\
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("project.asgi:app", host="127.0.0.1", port=8000, reload=True)
+'''
+
+MANAGE = '''\
+#!/usr/bin/env python3
+from rango_api.cli import cli
+
+if __name__ == "__main__":
+    cli()
+'''
+
+USERS_MODELS = '''\
+from rango_api.auth.models import AbstractUser
+
+
+class User(AbstractUser):
+    """Your user model. Add columns here, then run makemigrations and migrate."""
+
+    class Meta:
+        table = "users"
+'''
 
 # ----------------------------
-# STARTPROJECT
+# APP TEMPLATES
+# PREFIX is the app name in CamelCase and APP is the app name. Every app shares
+# one set of model and table names, so the prefix keeps two apps from clashing.
+# ----------------------------
+MODELS = '''\
+from tortoise import fields, models
+
+
+class PREFIXCategory(models.Model):
+    id = fields.IntField(primary_key=True)
+    name = fields.CharField(max_length=100, unique=True)
+    description = fields.TextField(null=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    def __str__(self):
+        return self.name
+
+    class Meta:
+        table = "APP_categories"
+
+
+class PREFIXExample(models.Model):
+    id = fields.IntField(primary_key=True)
+    title = fields.CharField(max_length=255)
+    description = fields.TextField(null=True)
+    category = fields.ForeignKeyField("models.PREFIXCategory", related_name="examples")
+    is_active = fields.BooleanField(default=True)
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    def __str__(self):
+        return self.title
+
+    class Meta:
+        table = "APP_examples"
+'''
+
+SERIALIZERS = '''\
+from rango_api.serializers import ModelSerializer
+from .models import PREFIXCategory, PREFIXExample
+
+
+class PREFIXCategorySerializer(ModelSerializer):
+    class Meta:
+        model = PREFIXCategory
+        fields = ["id", "name", "description", "created_at"]
+
+
+class PREFIXExampleSerializer(ModelSerializer):
+    class Meta:
+        model = PREFIXExample
+        fields = [
+            "id", "title", "description", "category",
+            "is_active", "created_at", "updated_at",
+        ]
+        nested_serializers = {"PREFIXCategory": PREFIXCategorySerializer}
+'''
+
+VIEWS = '''\
+from rango_api import ModelViewSet
+from .models import PREFIXCategory, PREFIXExample
+from .serializers import PREFIXCategorySerializer, PREFIXExampleSerializer
+
+# Who may use these views? Set permission_classes on a view to decide. Until then:
+# - in a project without users, anyone can read and nobody can make changes
+# - in a project with users, any logged-in user can read and change every row
+# To limit which rows a request can reach, override get_queryset.
+
+
+class PREFIXCategoryViewSet(ModelViewSet):
+    model = PREFIXCategory
+    serializer_class = PREFIXCategorySerializer
+    search_fields = ["name"]
+    ordering_fields = ["name", "created_at"]
+
+
+class PREFIXExampleViewSet(ModelViewSet):
+    model = PREFIXExample
+    serializer_class = PREFIXExampleSerializer
+    search_fields = ["title"]
+    filter_fields = ["category", "is_active"]
+    ordering_fields = ["title", "created_at"]
+'''
+
+URLS = '''\
+from rango_api.router import Router
+from . import views
+
+router = Router()
+router.register("/categories", views.PREFIXCategoryViewSet)
+router.register("/examples", views.PREFIXExampleViewSet)
+'''
+
+TESTS = '''\
+"""Run with: rango test"""
+from apps.APPNAME.models import PREFIXCategory
+
+
+def test_categories(client, run):
+    """``client`` uses a new, empty database, and ``run`` calls async functions."""
+
+    async def create():
+        await PREFIXCategory.create(name="First")
+
+    run(create)
+    response = client.get("/APPNAME/categories")
+    assert response.status_code in (200, 401)  # 401: the project requires login
+    if response.status_code == 200:
+        assert response.json()["count"] == 1
+'''
+
+
+# ----------------------------
+# EDITING PROJECT FILES
+# ----------------------------
+def _with_installed_app(source: str, app: str) -> Optional[str]:
+    """Return settings source with ``app`` installed, or None if that isn't possible."""
+    for node in ast.parse(source).body:
+        if (
+            isinstance(node, ast.Assign)
+            and any(getattr(t, "id", None) == "INSTALLED_APPS" for t in node.targets)
+            and isinstance(node.value, ast.List)
+        ):
+            break
+    else:
+        return None
+    items = node.value.elts
+    if any(isinstance(i, ast.Constant) and i.value == app for i in items):
+        return source
+
+    # Insert after the last item, so existing entries and comments are untouched.
+    lines = source.splitlines(keepends=True)
+    if items:
+        row, column = items[-1].end_lineno - 1, items[-1].end_col_offset
+        entry = f',\n    "{app}"'
+    else:
+        row, column = node.value.lineno - 1, node.value.col_offset + 1
+        entry = f'\n    "{app}",\n'
+    line = lines[row].encode()  # ast columns count bytes
+    lines[row] = (line[:column] + entry.encode() + line[column:]).decode()
+    return "".join(lines)
+
+
+def _with_include(source: str, module: str, name: str) -> str:
+    """Return URLs source that serves ``module``'s router under /name."""
+    imports = [n for n in ast.parse(source).body if isinstance(n, (ast.Import, ast.ImportFrom))]
+    lines = source.splitlines()
+    lines.insert(
+        imports[-1].end_lineno if imports else 0,
+        f"from {module} import router as {name}_router",
+    )
+    lines.append(f'router.include({name}_router, prefix="/{name}")')
+    return "\n".join(lines) + "\n"
+
+
+# ----------------------------
+# PROJECT COMMANDS
 # ----------------------------
 @cli.command()
-def startproject(name: str):
-    project_dir = Path.cwd() / name
-    if project_dir.exists():
-        typer.echo(f"Project '{name}' exists")
-        raise typer.Exit(code=1)
-    os.makedirs(project_dir / "apps", exist_ok=True)
-    os.makedirs(project_dir / "project", exist_ok=True)
-    # settings.py
-    (project_dir / "project" / "settings.py").write_text(
-        "DATABASE_URL='sqlite://db.sqlite3'\n"
-        "TORTOISE_ORM={\n"
-        "    'connections':{'default': DATABASE_URL},\n"
-        "    'apps':{\n"
-        "        'models':{\n"
-        "            'models':['aerich.models'],\n"
-        "            'default_connection':'default'\n"
-        "            }\n"
-        "        }\n"
-        "}\n\n"
-        "INSTALLED_APPS = []\n"
-    )
-    # urls.py
-    (project_dir / "project" / "urls.py").write_text(
-        "from rango_api.router import Router\n"
-        "from .views import HomeView\n\n"
-        "router = Router()\n"
-        "router.add(\"/\", HomeView, methods=[\"GET\"])\n"
-    )
-    # views.py
-    (project_dir / "project" / "views.py").write_text(
-        "from rango_api.generics import ListCreateView\n"
-        "from starlette.responses import JSONResponse\n\n"
-        "class HomeView:\n"
-        "    async def get(self, request):\n"
-        "        return JSONResponse({\"message\": \"Welcome to Rango Framework!\"})\n"
-    )
-    # asgi.py
-    (project_dir / "project" / "asgi.py").write_text(
-        "import sys\n"
-        "from pathlib import Path\n"
-        "sys.path.append(str(Path(__file__).resolve().parent.parent.parent))\n\n"
-        "from rango_api.core import RangoApp\n"
-        "from rango_api.middleware import SimpleCORSMiddleware\n"
-        "from project.urls import router\n\n"
-        "app = RangoApp(debug=True)\n"
-        "app.add_middleware(SimpleCORSMiddleware)\n"
-        "app.include_router(router)\n"
-    )
-    # main.py
-    (project_dir / "main.py").write_text(
-        "from project.asgi import app\n"
-        "if __name__=='__main__':\n"
-        "    import uvicorn\n"
-        "    uvicorn.run(\"project.asgi:app\", host='127.0.0.1', port=8000, reload=True)\n"
-    )
-    
-    # Create a simple manage.py for the project
-    (project_dir / "manage.py").write_text(
-        "#!/usr/bin/env python3\n"
-        "from rango_api.cli import cli\n\n"
-        "if __name__ == \"__main__\":\n"
-        "    cli()\n"
-    )
-    
+def startproject(
+    name: str,
+    with_users: bool = typer.Option(
+        False, "--with-users", help="Include a user model and login"
+    ),
+):
+    """Create a new project folder."""
+    if with_users:
+        _require_users_extra()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+        _fail("project names may only contain letters, digits, '-' and '_'")
+    root = Path.cwd() / name
+    if root.exists():
+        _fail(f"'{name}' already exists")
+    (root / "apps").mkdir(parents=True)
+    (root / "project").mkdir()
+    for path, content in {
+        "project/settings.py": SETTINGS,
+        "project/urls.py": PROJECT_URLS,
+        "project/views.py": PROJECT_VIEWS,
+        "project/asgi.py": ASGI,
+        "main.py": MAIN,
+        "manage.py": MANAGE,
+        ".gitignore": "__pycache__/\n.env\n.venv/\ndb.sqlite3*\n",
+    }.items():
+        (root / path).write_text(content, encoding="utf-8")
+    if with_users:
+        _add_users(root)
     typer.echo(f"Project '{name}' created!")
 
-# ----------------------------
-# STARTAPP
-# ----------------------------
+
+def _require_users_extra():
+    if importlib.util.find_spec("argon2") is None:
+        _fail('users need an extra package. Run: pip install "rango-api[users]"')
+
+
+def _add_users(root: Path):
+    """Add the user model, login URLs and settings to a project."""
+    folder = root / "apps" / "users"
+    if folder.exists():
+        _fail("apps/users already exists; nothing was changed")
+    for models in sorted((root / "apps").glob("*/models.py")):
+        if re.search(r"^class User\b", models.read_text(encoding="utf-8"), re.MULTILINE):
+            _fail(f"{models.relative_to(root)} already has a User model; nothing was changed")
+    _edit_project(
+        root, ["rango_api.auth", "apps.users"], "rango_api.auth.urls", "auth",
+        folder, {"__init__.py": "", "models.py": USERS_MODELS},
+    )
+
+
+def _edit_project(root, apps, urls_module, url_name, folder, files):
+    """Create an app folder and register it. Changes nothing if any part can't work."""
+    settings_file, urls_file = root / "project/settings.py", root / "project/urls.py"
+    old_settings = new_settings = settings_file.read_text(encoding="utf-8")
+    try:
+        for app in apps:
+            new_settings = _with_installed_app(new_settings, app)
+            if new_settings is None:
+                _fail("project/settings.py has no INSTALLED_APPS list")
+        new_urls = _with_include(
+            urls_file.read_text(encoding="utf-8"), urls_module, url_name
+        )
+    except (SyntaxError, OSError) as exc:
+        _fail(f"cannot read the project files: {exc}")
+
+    folder.mkdir(parents=True)
+    for filename, content in files.items():
+        (folder / filename).write_text(content, encoding="utf-8")
+    settings_file.write_text(new_settings, encoding="utf-8")
+    urls_file.write_text(new_urls, encoding="utf-8")
+
+    if "in INSTALLED_APPS" not in old_settings:  # project from an older version
+        models = ", ".join(f'"{app}.models"' for app in apps)
+        typer.echo(
+            f"Note: also add {models} to the models list in TORTOISE_ORM "
+            "(project/settings.py)."
+        )
+
+
+@cli.command()
+def addusers():
+    """Add a user model and login to this project."""
+    root = _require_project()
+    _require_users_extra()
+    _add_users(root)
+    typer.echo(
+        "Users added. Views without permission_classes now require login.\n"
+        "Next: run makemigrations and migrate (or initdb in a new project), "
+        "then createsuperuser."
+    )
+
+
+@cli.command()
+def adddocs():
+    """Add API docs at /docs to this project."""
+    urls = _require_project() / "project" / "urls.py"
+    source = urls.read_text(encoding="utf-8")
+    if "rango_api.docs" in source:
+        _fail("project/urls.py already has the API docs; nothing was changed")
+    try:
+        urls.write_text(_with_include(source, "rango_api.docs", "docs"), encoding="utf-8")
+    except SyntaxError as exc:
+        _fail(f"cannot read the project files: {exc}")
+    typer.echo(
+        "API docs added at /docs/. They are public, or admin-only if the project has "
+        "users.\nWith RANGO_DEBUG=1, everyone can see them."
+    )
+
+
 @cli.command()
 def startapp(name: str):
-    project_path = Path.cwd()
-    apps_dir = project_path / "apps"
-    app_dir = apps_dir / name
-    if not (project_path / "project" / "settings.py").exists():
-        typer.echo("Not in a Rango project")
-        raise typer.Exit(code=1)
-    os.makedirs(app_dir, exist_ok=True)
-    (app_dir / "__init__.py").write_text("")
-    (app_dir / "models.py").write_text(
-        "from tortoise import fields, models\n\n\n"
-        "class Category(models.Model):\n"
-        "    id = fields.IntField(pk=True)\n"
-        "    name = fields.CharField(max_length=100, unique=True)\n"
-        "    description = fields.TextField(null=True)\n"
-        "    created_at = fields.DatetimeField(auto_now_add=True)\n\n"
-        "    def __str__(self):\n"
-        "        return self.name\n"
-        "    \n"
-        "    class Meta:\n"
-        "        table = 'categories'\n\n\n"
-        "class Example(models.Model):\n"
-        "    id = fields.IntField(pk=True)\n"
-        "    title = fields.CharField(max_length=255)\n"
-        "    description = fields.TextField(null=True)\n"
-        "    category = fields.ForeignKeyField('models.Category', related_name='examples')\n"
-        "    is_active = fields.BooleanField(default=True)\n"
-        "    created_at = fields.DatetimeField(auto_now_add=True)\n"
-        "    updated_at = fields.DatetimeField(auto_now=True)\n\n"
-        "    def __str__(self):\n"
-        "        return self.title\n"
-        "    \n"
-        "    class Meta:\n"
-        "        table = 'examples'\n"
-    )
-    (app_dir / "serializers.py").write_text(
-        "from rango_api.serializers import ModelSerializer\n"
-        "from .models import Example, Category\n\n"
-        "class CategorySerializer(ModelSerializer):\n"
-        "    class Meta:\n"
-        "        model = Category\n"
-        "        fields = [\"id\", \"name\", \"description\", \"created_at\"]\n\n"
-        "class ExampleSerializer(ModelSerializer):\n"
-        "    class Meta:\n"
-        "        model = Example\n"
-        "        fields = [\"id\", \"title\", \"description\", \"category\", \"is_active\", \"created_at\", \"updated_at\"]\n"
-        "        nested_serializers = {\n"
-        "            'Category': CategorySerializer\n"
-        "        }\n"
-    )
-    (app_dir / "views.py").write_text(
-        "from rango_api.generics import ListCreateView, RetrieveUpdateDeleteView\n"
-        "from .models import Example, Category\n"
-        "from .serializers import ExampleSerializer, CategorySerializer\n\n"
-        "class CategoryListCreateView(ListCreateView):\n"
-        "    model = Category\n"
-        "    serializer_class = CategorySerializer\n\n"
-        "class CategoryDetailView(RetrieveUpdateDeleteView):\n"
-        "    model = Category\n"
-        "    serializer_class = CategorySerializer\n\n"
-        "class ExampleListCreateView(ListCreateView):\n"
-        "    model = Example\n"
-        "    serializer_class = ExampleSerializer\n"
-        "    select_related = ['category']  # Optimize foreign key queries\n\n"
-        "class ExampleDetailView(RetrieveUpdateDeleteView):\n"
-        "    model = Example\n"
-        "    serializer_class = ExampleSerializer\n"
-        "    select_related = ['category']  # Optimize foreign key queries\n"
-    )
-    (app_dir / "urls.py").write_text(
-        "from rango_api.router import Router\n"
-        "from .views import ExampleListCreateView, ExampleDetailView, CategoryListCreateView, CategoryDetailView\n\n"
-        "router = Router()\n"
-        "# Category endpoints\n"
-        "router.add(\"/categories\", CategoryListCreateView, methods=[\"GET\", \"POST\"])\n"
-        "router.add(\"/categories/{id}\", CategoryDetailView, methods=[\"GET\", \"PUT\", \"PATCH\", \"DELETE\"])\n"
-        "# Example endpoints\n"
-        "router.add(\"/examples\", ExampleListCreateView, methods=[\"GET\", \"POST\"])\n"
-        "router.add(\"/examples/{id}\", ExampleDetailView, methods=[\"GET\", \"PUT\", \"PATCH\", \"DELETE\"])\n"
-    )
-    
-    # Update project settings to include the new app
-    _update_project_settings(project_path, name)
-    _update_project_urls(project_path, name)
-    
-    typer.echo(f"App '{name}' created and configured!")
+    """Create an app in apps/ and add it to the project."""
+    root = _require_project()
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", name) or keyword.iskeyword(name):
+        _fail("app names must be lowercase Python names, such as 'blog' or 'user_posts'")
+    if name in ("auth", "docs"):
+        _fail(f"'{name}' is reserved for built-in URLs; choose another name")
+    folder = root / "apps" / name
+    if folder.exists():
+        _fail(f"apps/{name} already exists; nothing was changed")
+
+    prefix = "".join(part.capitalize() for part in name.split("_"))
+    files = {
+        "__init__.py": "",
+        "models.py": MODELS,
+        "serializers.py": SERIALIZERS,
+        "views.py": VIEWS,
+        "urls.py": URLS,
+        "tests.py": TESTS,
+    }
+    _edit_project(root, [f"apps.{name}"], f"apps.{name}.urls", name, folder, {
+        filename: template.replace("PREFIX", prefix).replace("APP_", f"{name}_")
+        .replace("APPNAME", name)
+        for filename, template in files.items()
+    })
+    typer.echo(f"App '{name}' created. Its URLs start with /{name}/")
+
 
 # ----------------------------
 # DB COMMANDS
 # ----------------------------
 @cli.command()
 def initdb():
-    """Initialize Aerich configuration and create initial database."""
-    typer.echo("Initializing Aerich configuration...")
-    subprocess.run(["aerich", "init", "-t", "project.settings.TORTOISE_ORM"], check=False)
-    typer.echo("Creating initial database...")
-    subprocess.run(["aerich", "init-db"], check=False)
-    typer.echo("Database initialized successfully!")
+    """Set up migrations and create the database tables. Run once per project."""
+    _require_project()
+    # Aerich recommends Tortoise's own migrations here. Those can delete related rows
+    # on SQLite (see DATABASE_GUIDE.md), so don't send people there.
+    os.environ["AERICH_NO_TORTOISE_V1_WARNING"] = "1"
+    _run("aerich", "init", "-t", "project.settings.TORTOISE_ORM")
+    _run("aerich", "init-db")
+    typer.echo("Database initialized.")
+
 
 @cli.command()
-def makemigrations(message: str = "auto"):
-    """Create new migration files after model changes."""
-    typer.echo("Making migrations...")
-    subprocess.run(["aerich", "migrate", "--name", message], check=False)
-    typer.echo("Migrations created successfully!")
+def makemigrations(
+    message: str = typer.Argument("auto", help="Short description of the change"),
+    message_option: Optional[str] = typer.Option(None, "--message", "-m"),
+):
+    """Create a migration after changing models."""
+    _require_project()
+    name = re.sub(r"\W+", "_", message_option or message).strip("_") or "auto"
+    _run("aerich", "migrate", "--name", name)
+
 
 @cli.command()
 def migrate():
-    """Apply pending migrations to the database."""
-    typer.echo("Applying migrations...")
-    subprocess.run(["aerich", "upgrade"], check=False)
-    typer.echo("Migrations applied successfully!")
+    """Apply pending migrations."""
+    _require_project()
+    _run("aerich", "upgrade")
+
+
+@cli.command("migrate_status")
+@cli.command("migrate-status", hidden=True)
+def migrate_status():
+    """List all migrations, then the ones not applied yet."""
+    _require_project()
+    typer.echo("All migrations:")
+    _run("aerich", "history")
+    typer.echo("\nNot applied yet:")
+    _run("aerich", "heads")
+
+
+# ----------------------------
+# USER COMMANDS
+# ----------------------------
+def _with_database(action):
+    """Run ``action(User)`` with the project's database, reporting expected errors."""
+    from .auth.models import get_user_model
+
+    async def run():
+        try:
+            await init_db()
+            return await action(get_user_model())
+        finally:
+            await close_db()
+
+    try:
+        return asyncio.run(run())
+    except ValidationError as exc:
+        _fail(" ".join(str(message) for message in exc.errors.values()))
+    except IntegrityError:
+        _fail("that username or email is already taken")
+    except (ImproperlyConfigured, ORMValidationError) as exc:
+        _fail(str(exc))
+    except OperationalError as exc:
+        _fail(f"{exc}. Have you run initdb and migrate?")
+
+
+def _require_users():
+    root = _require_project()
+    sys.path.insert(0, str(root))  # the installed "rango" script doesn't have it
+    if "rango_api.auth" not in settings.INSTALLED_APPS:
+        _fail("this project has no users. Run: rango addusers")
+    _require_users_extra()
+
+
+def _new_password() -> str:
+    return os.environ.get("RANGO_PASSWORD") or typer.prompt(
+        "Password", hide_input=True, confirmation_prompt=True
+    )
+
 
 @cli.command()
-def migrate_status():
-    """Show migration status."""
-    typer.echo("Checking migration status...")
-    subprocess.run(["aerich", "status"], check=False)
+def createsuperuser(
+    username: Optional[str] = typer.Option(None),
+    email: Optional[str] = typer.Option(None),
+):
+    """Create an admin user. Set RANGO_PASSWORD to skip the password prompt."""
+    _require_users()
+    if username is None:
+        username = typer.prompt("Username")
+    if email is None:
+        email = typer.prompt("Email (optional)", default="", show_default=False)
+    password = _new_password()
+    _with_database(lambda User: User.create_user(
+        username, password, email=email or None, is_staff=True
+    ))
+    typer.echo("Admin user created.")
+
+
+@cli.command()
+def changepassword(username: str):
+    """Set a user's password and log them out everywhere."""
+    _require_users()
+    from .auth.models import normalize
+
+    password = _new_password()
+
+    async def change(User):
+        user = await User.filter(username=normalize(username)).first()
+        if user is None:
+            raise ValidationError({"username": f"There is no user {username!r}."})
+        await user.set_password(password)
+
+    _with_database(change)
+    typer.echo("Password changed.")
+
+
+# ----------------------------
+# DEVELOPER COMMANDS
+# ----------------------------
+@cli.command()
+def shell():
+    """Open a Python prompt with your models loaded. ``await`` works directly."""
+    root = _require_project()
+    sys.path.insert(0, str(root))
+    from .shell import run_shell
+
+    try:
+        run_shell()
+    except (ImproperlyConfigured, OperationalError) as exc:
+        _fail(str(exc))
+
+
+@cli.command(context_settings={
+    "allow_extra_args": True, "ignore_unknown_options": True, "help_option_names": [],
+})
+def test(context: typer.Context):
+    """Run the project's tests, with a temporary database. Takes pytest's options."""
+    _require_project()
+    for package in ("pytest", "httpx2"):
+        if importlib.util.find_spec(package) is None:
+            _fail('tests need extra packages. Run: pip install "rango-api[test]"')
+    _run(
+        "pytest", "-p", "rango_api.testing", "--import-mode=importlib",
+        "-o", "python_files=test_*.py *_test.py tests.py",
+        "-o", "consider_namespace_packages=true", *context.args,
+    )
+
+
+@cli.command()
+def check(
+    deploy: bool = typer.Option(False, "--deploy", help="Also check the settings for a public server"),
+):
+    """Look for mistakes in views and settings. Doesn't use the database."""
+    root = _require_project()
+    sys.path.insert(0, str(root))
+    from .checks import check_deployment, check_views
+
+    try:
+        app = importlib.import_module("project.asgi").app
+        errors, public = asyncio.run(check_views(app))
+    except ImproperlyConfigured as exc:
+        _fail(str(exc))
+    warnings = []
+    if deploy:
+        more, warnings = check_deployment()
+        errors += more
+    for label in public:
+        typer.echo(f"Public:  {label}: anyone can make changes")
+    for message in warnings:
+        typer.echo(f"Warning: {message}")
+    for message in errors:
+        typer.echo(f"Error:   {message}", err=True)
+    if errors:
+        raise typer.Exit(code=1)
+    typer.echo("No errors found.")
+
 
 # ----------------------------
 # RUN SERVER
 # ----------------------------
 @cli.command()
-def runserver(host: str = "127.0.0.1", port: int = 8000):
-    typer.echo(f"Running server at http://{host}:{port}")
-    subprocess.run(["uvicorn", "project.asgi:app", "--host", host, "--port", str(port), "--reload"])
+def runserver(
+    host: str = typer.Argument("127.0.0.1"),
+    port: int = typer.Argument(8000),
+    host_option: Optional[str] = typer.Option(None, "--host"),
+    port_option: Optional[int] = typer.Option(None, "--port"),
+):
+    """Start the development server, which reloads when code changes."""
+    _require_project()
+    if os.environ.get("RANGO_DEBUG") != "1":
+        typer.echo("Tip: set RANGO_DEBUG=1 to see tracebacks in responses.")
+    _run(
+        "uvicorn", "project.asgi:app", "--reload",
+        "--host", host_option or host, "--port", str(port_option or port),
+    )
+
 
 def main():
-    """Entry point for the CLI."""
+    """Entry point for the ``rango`` command."""
     cli()
 
+
 if __name__ == "__main__":
-    cli()
+    main()
