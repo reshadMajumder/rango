@@ -155,8 +155,8 @@ def build_router():
 
 @pytest.fixture(autouse=True)
 def public_by_default(request, monkeypatch):
-    """Only the tests in test_auth.py run with the real, login-required default."""
-    if request.module.__name__.endswith("test_auth"):
+    """Only the login and admin tests run with the real, login-required default."""
+    if request.module.__name__.endswith(("test_auth", "test_admin")):
         yield
     else:
         # Those tests load the user models, which makes the defaults stricter.

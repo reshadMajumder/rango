@@ -48,6 +48,19 @@ def user_info(user) -> dict:
     }
 
 
+def cookie_is_secure() -> bool:
+    secure = settings.SESSION_COOKIE_SECURE
+    return not settings.DEBUG if secure is None else secure
+
+
+def set_session_cookie(response, raw: str):
+    response.set_cookie(
+        settings.SESSION_COOKIE_NAME, raw,
+        max_age=int(settings.AUTH_TOKEN_LIFETIME.total_seconds()),
+        httponly=True, samesite="lax", secure=cookie_is_secure(),
+    )
+
+
 class _PasswordLogin:
     permission_classes = [AllowAny]
     authentication_classes = []  # an expired token must not block logging in again
@@ -84,13 +97,7 @@ class LoginView(_PasswordLogin):
         user = await self.login(request)
         raw, _ = await AuthToken.issue(user)
         response = _private(user_info(user))
-        secure = settings.SESSION_COOKIE_SECURE
-        response.set_cookie(
-            settings.SESSION_COOKIE_NAME, raw,
-            max_age=int(settings.AUTH_TOKEN_LIFETIME.total_seconds()),
-            httponly=True, samesite="lax",
-            secure=not settings.DEBUG if secure is None else secure,
-        )
+        set_session_cookie(response, raw)
         return response
 
 

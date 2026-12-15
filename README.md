@@ -20,6 +20,7 @@ A modern Python web framework built on Starlette with Django-like features for r
 Optional, added only when you ask for it:
 
 - **Users and login**: bearer tokens, session cookies, Argon2 password hashing
+- **Admin panel** to manage your data in the browser
 - **API docs**, generated from your code
 - **File uploads** and **Postgres** support
 
@@ -31,7 +32,7 @@ pip install "rango-api[users]"     # with users and login
 pip install "rango-api[postgres]"  # with Postgres support
 ```
 
-The other extras are `uploads`, `websockets` and `test`. Combine them with commas:
+The other extras are `admin`, `uploads`, `websockets` and `test`. Combine them with commas:
 
 ```bash
 pip install "rango-api[users,postgres,test]"
@@ -306,6 +307,71 @@ return JSONResponse({"detail": "Order placed"}, background=BackgroundTask(send_e
 They are lost if the server stops, so don't rely on them for payments or other
 important work.
 
+## Admin Panel (optional)
+
+The admin panel needs [users](#users-and-login-optional), so that people can log in.
+
+```bash
+pip install "rango-api[admin]"
+rango addadmin
+rango createsuperuser
+```
+
+Run the server with `RANGO_DEBUG=1` on your own machine and open
+http://127.0.0.1:8000/admin/. `addadmin` creates an `admin.py` in every app, and
+`startapp` does the same from then on. To choose what a page shows:
+
+```python
+from rango_api.admin import ModelAdmin, register
+from .models import Product
+
+class ProductAdmin(ModelAdmin):
+    list_display = ["name", "category", "price", "margin"]
+    search_fields = ["name", "category__name"]
+    filter_fields = ["category", "in_stock"]
+    ordering = ["name"]
+    readonly_fields = ["sku"]
+
+    def margin(self, product):           # a calculated column
+        return product.price - product.cost
+
+register(Product, ProductAdmin)
+```
+
+| Option | Meaning |
+|---|---|
+| `list_display` | Columns: fields, properties, or methods of the class |
+| `search_fields`, `filter_fields`, `ordering` | As on [list views](#lists) |
+| `fields` | Fields on the form. Defaults to every column that isn't private |
+| `readonly_fields` | Shown, but not editable |
+| `title`, `page_size` | The page's name, and rows per page (50) |
+
+**Every user with `is_staff` can see and change everything registered here**, including
+other users. To limit that, override these:
+
+```python
+class ProductAdmin(ModelAdmin):
+    def get_queryset(self, request):
+        return Product.filter(archived=False)
+
+    async def has_permission(self, request, action, obj=None):
+        return action != "delete"        # "view", "add", "change" or "delete"
+
+    async def before_save(self, request, data, obj=None):
+        return {**data, "editor_id": request.user.pk}
+```
+
+- A model's `private_fields`, such as password hashes, never appear.
+- Before deleting, the page lists what the database will delete along with the row.
+- Every change is logged to the `rango.admin` logger with the user's id, the row and the
+  names of the changed fields. Configure Python logging at `INFO` level to keep that log.
+- The admin saves through the ORM, not through your API views, so hooks in your views
+  don't run. Put shared rules in the model's `save` method.
+- Login cookies need HTTPS unless `RANGO_DEBUG=1` is set.
+
+To remove it, delete the two `admin` lines from `project/urls.py`. The `admin.py` files do
+nothing without them.
+
 ## API Docs (optional)
 
 ```bash
@@ -520,6 +586,7 @@ Use `rango` or `python manage.py`:
 
 - `startproject <name> [--with-users]` - Create a new project
 - `addusers` - Add a user model and login to a project
+- `addadmin` - Add the admin panel to a project (needs users)
 - `adddocs` - Add API docs to a project
 - `startapp <name>` - Create an app. Never overwrites an existing one
 - `initdb` - Set up migrations and create the tables (once per project)
@@ -545,7 +612,7 @@ Settings come from `project/settings.py`, or from the module named by the
 |---|---|---|
 | `DEBUG` | `False` | Show tracebacks in responses |
 | `ALLOWED_HOSTS` | `[]` | Host names to serve. Empty means this machine only |
-| `API_TITLE` | `"API"` | Shown in the API docs |
+| `API_TITLE` | `"API"` | Shown in the API docs and the admin |
 | `DEFAULT_PERMISSION_CLASSES` | see [Permissions](#permissions) | For views without `permission_classes` |
 | `DEFAULT_RATE_LIMIT` | `None` | For example `"1000/hour"` per client |
 | `MAX_BODY_SIZE` | `2_500_000` | Largest request body in bytes |

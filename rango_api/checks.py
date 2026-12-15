@@ -1,5 +1,6 @@
 """The problems that ``rango check`` looks for."""
 import importlib.util
+import sys
 
 from starlette.routing import WebSocketRoute
 from tortoise import Tortoise
@@ -31,6 +32,14 @@ async def check_views(app) -> tuple:
             built_in = type(view).__module__.startswith("rango_api.")
             if everyone and method not in SAFE_METHODS and not built_in:
                 public.append(label)
+        if "rango_api.admin.options" in sys.modules:
+            if "rango_api.auth" not in settings.INSTALLED_APPS:
+                errors.append('The admin needs users: add "rango_api.auth" to INSTALLED_APPS')
+            for admin in sys.modules["rango_api.admin.options"].registry.values():
+                try:
+                    admin.check()
+                except (ImproperlyConfigured, AttributeError, TypeError) as exc:
+                    errors.append(f"Admin of {admin.model.__name__}: {exc}")
     finally:
         if settings.TORTOISE_ORM:
             await Tortoise.close_connections()

@@ -48,7 +48,7 @@ def python(code, cwd, *path):
 
 NO_USERS = """
 import sys
-sys.modules["argon2"] = None  # importing it now fails, as if it isn't installed
+sys.modules["argon2"] = sys.modules["jinja2"] = None  # as if they aren't installed
 from starlette.testclient import TestClient
 from project.asgi import app
 with TestClient(app) as c:
@@ -66,7 +66,9 @@ with TestClient(app) as c:
     assert c.post("/shop/categories", json={"name": "a"}).status_code == 201
     ShopCategoryViewSet.permission_classes = [IsAuthenticated]
     assert c.get("/shop/categories").status_code == 403
-assert not any(name.startswith("rango_api.auth") for name in sys.modules)
+assert not any(
+    name.startswith(("rango_api.auth", "rango_api.admin")) for name in sys.modules
+)
 """
 
 
@@ -222,7 +224,7 @@ def test_startapp_never_overwrites(project):
     assert (project / "project" / "settings.py").read_text() == settings
 
 
-@pytest.mark.parametrize("name", ["../../escaped", "my-app", "class", "1a", "Blog", "", "auth"])
+@pytest.mark.parametrize("name", ["../../escaped", "my-app", "class", "1a", "Blog", "", "auth", "admin", "docs"])
 def test_bad_app_names(project, name):
     before = sorted(project.parent.rglob("*"))
     assert rango("startapp", name, cwd=project).returncode != 0
@@ -335,3 +337,59 @@ def test_shell(project, monkeypatch, db_url):
     assert result.returncode == 0, result.stderr
     assert "count 1" in result.stdout and "name x" in result.stdout
     assert "ZeroDivisionError" in result.stderr
+
+
+ADMIN = """
+from starlette.testclient import TestClient
+from project.asgi import app
+from rango_api import settings
+with settings.override(SESSION_COOKIE_SECURE=False), TestClient(
+    app, headers={"Origin": "http://testserver"}
+) as c:
+    assert "/admin/login" in str(c.get("/admin/").url)
+    home = c.post("/admin/login", data={"username": "admin", "password": "first-password"})
+    for name in ("User", "Shop category", "Shop example", "Blog category"):
+        assert f">{name}</a>" in home.text, name
+    made = c.post("/admin/data/shopcategory/add", data={"name": "Books"})
+    assert "Added." in made.text and "Books" in made.text
+    assert c.get("/shop/categories").json()["count"] == 1
+"""
+
+
+def test_addadmin(user_project, monkeypatch, db_url):
+    project = user_project
+    if not db_url.startswith("sqlite"):
+        monkeypatch.setenv("DATABASE_URL", db_url)
+    ok("startapp", "shop", cwd=project)
+    assert not list((project / "apps").glob("*/admin.py"))
+    ok("addadmin", cwd=project)
+    assert rango("addadmin", cwd=project).returncode == 1
+    assert rango("startapp", "admin", cwd=project).returncode == 1
+    ok("startapp", "blog", cwd=project)  # apps made later are registered too
+    ok("initdb", cwd=project)
+    ok("createsuperuser", "--username", "admin", "--email", "", cwd=project,
+       RANGO_PASSWORD="first-password")
+    python(ADMIN, project, project)
+    assert "No errors" in ok("check", cwd=project)
+    assert "2 passed" in ok("test", "-q", "-p", "no:cacheprovider", cwd=project)
+
+    file = project / "apps/shop/admin.py"
+    file.write_text(
+        "from rango_api.admin import ModelAdmin, register\n"
+        "from .models import ShopCategory\n"
+        "class A(ModelAdmin):\n    list_display = ['nmae']\n"
+        "register(ShopCategory, A)\n"
+    )
+    result = rango("check", cwd=project)
+    assert result.returncode == 1 and "nmae" in result.stderr
+
+
+def test_addadmin_needs_users_and_keeps_existing_files(project):
+    result = rango("addadmin", cwd=project)
+    assert result.returncode == 1 and "rango addusers" in result.stderr
+    ok("startapp", "shop", cwd=project)
+    (project / "apps/shop/admin.py").write_text("# mine\n")
+    ok("addusers", cwd=project)
+    ok("addadmin", cwd=project)
+    assert (project / "apps/shop/admin.py").read_text() == "# mine\n"
+    assert "UserAdmin" in (project / "apps/users/admin.py").read_text()

@@ -215,6 +215,13 @@ class PREFIXExampleViewSet(ModelViewSet):
     ordering_fields = ["title", "created_at"]
 '''
 
+USERS_ADMIN = '''\
+from rango_api.admin import UserAdmin, register
+from .models import User
+
+register(User, UserAdmin)
+'''
+
 URLS = '''\
 from rango_api.router import Router
 from . import views
@@ -321,6 +328,31 @@ def startproject(
     typer.echo(f"Project '{name}' created!")
 
 
+def _admin_source(models: str) -> str:
+    """An admin.py that registers every model in a models.py."""
+    names = [
+        node.name for node in ast.parse(models).body
+        if isinstance(node, ast.ClassDef) and any(
+            getattr(base, "attr", getattr(base, "id", "")) == "Model" for base in node.bases
+        ) and "abstract = True" not in (ast.get_source_segment(models, node) or "")
+    ]
+    lines = ["from rango_api.admin import register"]
+    if names:
+        lines.append(f"from .models import {', '.join(names)}")
+    lines += [
+        "",
+        "# To choose columns, search and filters, pass your own ModelAdmin as well:",
+        "# https://github.com/reshadMajumder/rango#admin-panel-optional",
+        *(f"register({name})" for name in names),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _has_admin(root: Path) -> bool:
+    urls = root / "project" / "urls.py"
+    return urls.exists() and "rango_api.admin" in urls.read_text(encoding="utf-8")
+
+
 def _require_users_extra():
     if importlib.util.find_spec("argon2") is None:
         _fail('users need an extra package. Run: pip install "rango-api[users]"')
@@ -383,6 +415,41 @@ def addusers():
 
 
 @cli.command()
+def addadmin():
+    """Add a web page at /admin to manage your data. Needs users."""
+    root = _require_project()
+    sys.path.insert(0, str(root))
+    if "rango_api.auth" not in settings.INSTALLED_APPS:
+        _fail("the admin needs users, so that people can log in. Run: rango addusers")
+    if any(importlib.util.find_spec(name) is None for name in ("argon2", "jinja2")):
+        _fail('the admin needs extra packages. Run: pip install "rango-api[admin]"')
+    if _has_admin(root):
+        _fail("project/urls.py already has the admin; nothing was changed")
+
+    urls, files = root / "project" / "urls.py", {}
+    try:
+        source = _with_include(
+            urls.read_text(encoding="utf-8"), "rango_api.admin.urls", "admin"
+        )
+        for models in sorted((root / "apps").glob("*/models.py")):
+            target, text = models.parent / "admin.py", models.read_text(encoding="utf-8")
+            if target.exists():
+                continue
+            is_users = re.search(r"^class User\(AbstractUser\)", text, re.MULTILINE)
+            files[target] = USERS_ADMIN if is_users else _admin_source(text)
+    except (SyntaxError, OSError) as exc:
+        _fail(f"cannot read the project files: {exc}")
+    for target, content in files.items():
+        target.write_text(content, encoding="utf-8")
+        typer.echo(f"Created {target.relative_to(root)}")
+    urls.write_text(source, encoding="utf-8")
+    typer.echo(
+        "Admin added at /admin/. Every user with is_staff can change all data in it.\n"
+        "Create an admin user with: rango createsuperuser"
+    )
+
+
+@cli.command()
 def adddocs():
     """Add API docs at /docs to this project."""
     urls = _require_project() / "project" / "urls.py"
@@ -405,7 +472,7 @@ def startapp(name: str):
     root = _require_project()
     if not re.fullmatch(r"[a-z][a-z0-9_]*", name) or keyword.iskeyword(name):
         _fail("app names must be lowercase Python names, such as 'blog' or 'user_posts'")
-    if name in ("auth", "docs"):
+    if name in ("admin", "auth", "docs"):
         _fail(f"'{name}' is reserved for built-in URLs; choose another name")
     folder = root / "apps" / name
     if folder.exists():
@@ -420,6 +487,8 @@ def startapp(name: str):
         "urls.py": URLS,
         "tests.py": TESTS,
     }
+    if _has_admin(root):
+        files["admin.py"] = _admin_source(MODELS)
     _edit_project(root, [f"apps.{name}"], f"apps.{name}.urls", name, folder, {
         filename: template.replace("PREFIX", prefix).replace("APP_", f"{name}_")
         .replace("APPNAME", name)
